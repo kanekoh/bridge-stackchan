@@ -813,6 +813,51 @@ class TestChatWithOpenAIResponses:
         assert "Fast mode requested" not in caplog.text
 
 
+    async def _run_with_responses(self, responses: list[dict], function_outputs: list):
+        mock_http = _make_mock_http_client()
+        mock_http.post = AsyncMock(side_effect=[_make_mock_response(r) for r in responses])
+        with (
+            patch("bridge.llm.backends._get_setting", return_value=""),
+            patch("main._http_client", mock_http),
+            patch("main._handle_function_calls", AsyncMock(side_effect=function_outputs)),
+            patch("bridge.llm.backends._get_session_data",
+                  return_value=main._SessionData(None, 0, 0, None)),
+            patch("bridge.llm.backends._save_session"),
+        ):
+            return await chat_with_openai_responses("テスト", session_key="s")
+
+    async def test_breakdown_logged_for_single_round(self, caplog):
+        """返答ごとに、往復回数・処理された tier・トークン数がログに1行で残る。"""
+        body = {
+            "id": "resp_1", "output_text": "返事", "service_tier": "priority",
+            "usage": {"input_tokens": 4200, "input_tokens_details": {"cached_tokens": 3800},
+                      "output_tokens": 30, "output_tokens_details": {"reasoning_tokens": 0}},
+        }
+        with caplog.at_level("INFO"):
+            await self._run_with_responses([body], [None])
+        line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("LLM breakdown"))
+        assert "purpose=chat" in line
+        assert "rounds=1" in line
+        assert "tiers=priority" in line
+        assert '"in": 4200' in line and '"cached": 3800' in line and '"out": 30' in line
+
+    async def test_breakdown_counts_tool_rounds(self, caplog):
+        """道具を呼ぶと2往復になる。呼んだ道具の名前と往復ごとの tier が分かる。"""
+        first = {
+            "id": "resp_1", "service_tier": "default",
+            "output": [{"type": "function_call", "name": "set_timer", "call_id": "c1", "arguments": "{}"}],
+        }
+        second = {"id": "resp_2", "output_text": "セットしたよ", "service_tier": "priority"}
+        fn_out = [{"type": "function_call_output", "call_id": "c1", "output": "ok"}]
+        with caplog.at_level("INFO"):
+            reply = await self._run_with_responses([first, second], [fn_out, None])
+        assert reply == "セットしたよ"
+        line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("LLM breakdown"))
+        assert "rounds=2" in line
+        assert "tiers=default,priority" in line
+        assert '"called": ["set_timer"]' in line
+
+
 # ── unit: chat_with_llm ───────────────────────────────────────────────────────
 
 class TestChatWithLLM:

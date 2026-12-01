@@ -1,7 +1,9 @@
 """LLM Backend Protocol and implementations (OpenClaw, OpenAI Responses)."""
 import asyncio
+import json
 import logging
 import sys
+import time
 from datetime import datetime
 from typing import Protocol
 
@@ -90,6 +92,42 @@ def _resolve_service_tier(purpose: str) -> str | None:
         return None
     tier = _get_setting("openai_responses_service_tier", "") or _cfg_val("OPENAI_RESPONSES_SERVICE_TIER")
     return "fast" if tier == "fast" else None
+
+
+def _round_stats(data: dict, api_ms: int, tool_ms: int | None) -> dict:
+    """1往復ぶんの内訳。どこで時間を使っているかをログから追えるようにする。"""
+    usage = data.get("usage") or {}
+    called = []
+    for item in data.get("output") or []:
+        kind = item.get("type")
+        if kind == "function_call":
+            called.append(item.get("name") or "?")
+        elif kind and kind.endswith("_call"):  # web_search_call など API 側で動いた道具
+            called.append(kind)
+    return {
+        "api_ms": api_ms,
+        "tool_ms": tool_ms,
+        "tier": data.get("service_tier"),
+        "in": usage.get("input_tokens"),
+        "cached": (usage.get("input_tokens_details") or {}).get("cached_tokens"),
+        "out": usage.get("output_tokens"),
+        "reasoning": (usage.get("output_tokens_details") or {}).get("reasoning_tokens"),
+        "called": called,
+    }
+
+
+def _log_llm_breakdown(purpose: str, model: str, session_key: str | None, rounds: list[dict], total_ms: int) -> None:
+    """返答1回ぶんのまとめ。往復回数・API の待ち・道具の実行・トークン・処理された tier。"""
+    api_total = sum(r["api_ms"] for r in rounds)
+    tool_total = sum(r["tool_ms"] or 0 for r in rounds)
+    logger.info(
+        "LLM breakdown: purpose=%s model=%s session_key=%s rounds=%d total_ms=%d api_ms=%d "
+        "tool_ms=%d other_ms=%d tiers=%s per_round=%s",
+        purpose, model, session_key or "(none)", len(rounds), total_ms, api_total, tool_total,
+        total_ms - api_total - tool_total,
+        ",".join(str(r["tier"]) for r in rounds),
+        json.dumps(rounds, ensure_ascii=False),
+    )
 
 
 def _resolve_max_output_tokens(purpose: str):
@@ -395,13 +433,18 @@ class OpenAIResponsesBackend:
                 tools.append({"type": OPENAI_RESPONSES_WEB_SEARCH_TOOL})
 
         logger.info(
-            "OpenAI Responses request: model=%s session_key=%s previous_response_id=%s "
-            "char_in=%d char_out=%d has_summary=%s web_search=%s on_demand=%s",
-            OPENAI_RESPONSES_MODEL, session_key or "(none)", previous_response_id or "(none)",
+            "OpenAI Responses request: purpose=%s model=%s service_tier=%s session_key=%s "
+            "previous_response_id=%s char_in=%d char_out=%d has_summary=%s web_search=%s on_demand=%s "
+            "instructions_chars=%d tools=%d tools_chars=%d",
+            purpose, OPENAI_RESPONSES_MODEL, service_tier or "default", session_key or "(none)",
+            previous_response_id or "(none)",
             session.char_count_in, session.char_count_out, bool(session.summary),
             OPENAI_RESPONSES_WEB_SEARCH, OPENAI_RESPONSES_WEB_SEARCH_ON_DEMAND,
+            len("\n\n".join(instructions_parts)), len(tools), len(json.dumps(tools, ensure_ascii=False)),
         )
 
+        _t_start = time.monotonic()
+        rounds: list[dict] = []
         for _ in range(5):  # Function calling ループ（最大 5 回）
             # ON_DEMAND モードで LLM が前ターンに request_web_search を呼んでいたら、
             # ここで本物の web_search_preview に差し替える（Pass 2 への昇格）
@@ -435,6 +478,7 @@ class OpenAIResponsesBackend:
             if tools:
                 payload["tools"] = tools
 
+            _t_api = time.monotonic()
             try:
                 resp = await _http_client.post(url, json=payload, headers=headers)
 
@@ -474,9 +518,14 @@ class OpenAIResponsesBackend:
                     data.get("service_tier"), OPENAI_RESPONSES_MODEL,
                 )
 
+            api_ms = round((time.monotonic() - _t_api) * 1000)
+
             response_id = data.get("id")
             output = data.get("output", [])
+            _t_tool = time.monotonic()
             function_outputs = await _handle_function_calls(output, notify_ctx)
+            tool_ms = round((time.monotonic() - _t_tool) * 1000) if function_outputs is not None else None
+            rounds.append(_round_stats(data, api_ms, tool_ms))
 
             if function_outputs is None:
                 # 最終テキストレスポンス → ここでのみ DB に保存する
@@ -490,6 +539,10 @@ class OpenAIResponsesBackend:
                                 break
                         if reply_text:
                             break
+                _log_llm_breakdown(
+                    purpose, OPENAI_RESPONSES_MODEL, session_key, rounds,
+                    round((time.monotonic() - _t_start) * 1000),
+                )
                 if not reply_text:
                     raise RuntimeError(f"OpenAI Responses response に返答テキストが見つかりません: {data}")
 
