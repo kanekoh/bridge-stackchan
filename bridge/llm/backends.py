@@ -80,6 +80,18 @@ def _resolve_model(purpose: str) -> str:
     return chat_model
 
 
+def _resolve_service_tier(purpose: str) -> str | None:
+    """Fast モードで送るなら "fast"、通常なら None（service_tier を送らない）。
+
+    Fast は料金が2倍なので、待ち時間がそのまま体感になる会話（purpose=chat）だけに付ける。
+    通知・記憶・作曲は待たせても困らないため、設定が fast でも通常のまま。
+    """
+    if purpose != "chat":
+        return None
+    tier = _get_setting("openai_responses_service_tier", "") or _cfg_val("OPENAI_RESPONSES_SERVICE_TIER")
+    return "fast" if tier == "fast" else None
+
+
 def _resolve_max_output_tokens(purpose: str):
     """記憶抽出と作曲は出力上限を広げる（JSON が途中で切れると全滅するため）。"""
     configured = _cfg_val("OPENAI_RESPONSES_MAX_OUTPUT_TOKENS")
@@ -304,6 +316,7 @@ class OpenAIResponsesBackend:
         OPENAI_RESPONSES_MODEL = _resolve_model(purpose)
         OPENAI_RESPONSES_MAX_OUTPUT_TOKENS = _resolve_max_output_tokens(purpose)
         OPENAI_RESPONSES_REASONING_EFFORT = _get_setting("openai_responses_reasoning_effort", "") or _cfg_val("OPENAI_RESPONSES_REASONING_EFFORT")
+        service_tier = _resolve_service_tier(purpose)
         OPENAI_RESPONSES_WEB_SEARCH = _cfg_val("OPENAI_RESPONSES_WEB_SEARCH")
         OPENAI_RESPONSES_WEB_SEARCH_ON_DEMAND = _cfg_val("OPENAI_RESPONSES_WEB_SEARCH_ON_DEMAND")
         OPENAI_RESPONSES_WEB_SEARCH_TOOL = _cfg_val("OPENAI_RESPONSES_WEB_SEARCH_TOOL")
@@ -417,6 +430,8 @@ class OpenAIResponsesBackend:
                 payload["max_output_tokens"] = OPENAI_RESPONSES_MAX_OUTPUT_TOKENS
             if OPENAI_RESPONSES_REASONING_EFFORT and _supports_reasoning_effort(OPENAI_RESPONSES_MODEL):
                 payload["reasoning"] = {"effort": OPENAI_RESPONSES_REASONING_EFFORT}
+            if service_tier:
+                payload["service_tier"] = service_tier
             if tools:
                 payload["tools"] = tools
 
@@ -450,6 +465,14 @@ class OpenAIResponsesBackend:
             except Exception as e:
                 logger.error("OpenAI Responses error: type=%s message=%s", type(e).__name__, e)
                 raise
+
+            # 混雑時、Fast は通常処理に落とされることがある（その回は通常料金）。
+            # gpt-5.6 以前は Fast で処理されると "priority" が返る。落ちたら "default"。
+            if service_tier and data.get("service_tier") not in ("fast", "priority"):
+                logger.warning(
+                    "Fast mode requested but served as service_tier=%s (model=%s)",
+                    data.get("service_tier"), OPENAI_RESPONSES_MODEL,
+                )
 
             response_id = data.get("id")
             output = data.get("output", [])

@@ -436,12 +436,35 @@ class TestTranscribeAudio:
 
     async def test_uses_japanese_language(self):
         mock_create = AsyncMock(return_value=MagicMock(text="テスト"))
-        with patch("main._openai_client") as mock_client:
+        with (
+            patch("main._openai_client") as mock_client,
+            # 設定画面の値（手元の DB）に左右されず、既定値を確かめる
+            patch("bridge.integrations.stt._get_setting", return_value=""),
+        ):
             mock_client.audio.transcriptions.create = mock_create
             await transcribe_audio(b"fake-audio", "test.wav")
         kwargs = mock_create.call_args.kwargs
-        assert kwargs["model"] == "whisper-1"
+        assert kwargs["model"] == main.STT_MODEL  # 設定画面が空なら環境変数 / 既定値
         assert kwargs["language"] == "ja"
+
+    def test_default_model_is_gpt_transcribe(self):
+        """何も指定しなければ gpt-transcribe。whisper-1 などは 2027-02-26 に停止する。
+
+        手元の .env に STT_MODEL があると既定値を確かめられないため、
+        .env を読まず STT_MODEL も外した別プロセスで bridge.config を読む。
+        """
+        import subprocess
+        import sys
+        env = {k: v for k, v in os.environ.items() if k != "STT_MODEL"}
+        code = (
+            "import dotenv; dotenv.load_dotenv = lambda *a, **k: None\n"
+            "import bridge.config as c; print(c.STT_MODEL)"
+        )
+        out = subprocess.run(
+            [sys.executable, "-c", code], env=env, capture_output=True, text=True,
+            cwd=os.path.dirname(os.path.abspath(__file__)), check=True,
+        )
+        assert out.stdout.strip() == "gpt-transcribe"
 
     async def test_filename_used_as_buffer_name(self):
         """The filename is set on the BytesIO buffer (required by the OpenAI SDK)."""
@@ -742,6 +765,52 @@ class TestChatWithOpenAIResponses:
         payload = mock_http.post.call_args.kwargs["json"]
         tool_types = [t.get("type") for t in payload.get("tools", [])]
         assert "web_search_preview" not in tool_types
+
+
+    async def _payload_with_tier(self, tier: str, purpose: str = "chat", served: str | None = None) -> dict:
+        body = {"id": "resp_t", "output_text": "返事"}
+        if served:
+            body["service_tier"] = served
+        mock_http = _make_mock_http_client(post_response=_make_mock_response(body))
+        with (
+            patch("main.OPENAI_RESPONSES_SERVICE_TIER", tier),
+            patch("bridge.llm.backends._get_setting", return_value=""),
+            patch("main._http_client", mock_http),
+            # 会話履歴は DB から読む。ここでは DB を持たないので空の履歴を返す
+            patch("bridge.llm.backends._get_session_data",
+                  return_value=main._SessionData(None, 0, 0, None)),
+            patch("bridge.llm.backends._save_session"),
+        ):
+            await chat_with_openai_responses("テスト", session_key="s", purpose=purpose)
+        return mock_http.post.call_args.kwargs["json"]
+
+    async def test_fast_mode_sent_for_chat(self):
+        """Fast を選ぶと会話の返答に service_tier=fast が付く。"""
+        payload = await self._payload_with_tier("fast")
+        assert payload["service_tier"] == "fast"
+
+    async def test_fast_mode_off_by_default(self):
+        """通常のときは service_tier 自体を送らない（API 側の既定に任せる）。"""
+        payload = await self._payload_with_tier("default")
+        assert "service_tier" not in payload
+
+    @pytest.mark.parametrize("purpose", ["notify", "memory", "compose"])
+    async def test_fast_mode_not_used_outside_chat(self, purpose):
+        """料金2倍なので、待たせても困らない通知・記憶・作曲には付けない。"""
+        payload = await self._payload_with_tier("fast", purpose=purpose)
+        assert "service_tier" not in payload
+
+    async def test_fast_mode_downgrade_is_logged(self, caplog):
+        """混雑で通常処理に落とされたら気づけるように警告を残す。"""
+        with caplog.at_level("WARNING"):
+            await self._payload_with_tier("fast", served="default")
+        assert "Fast mode requested but served as service_tier=default" in caplog.text
+
+    async def test_fast_mode_served_is_not_logged(self, caplog):
+        """gpt-5.6 系は Fast で処理されると priority が返る。これは落ちていない。"""
+        with caplog.at_level("WARNING"):
+            await self._payload_with_tier("fast", served="priority")
+        assert "Fast mode requested" not in caplog.text
 
 
 # ── unit: chat_with_llm ───────────────────────────────────────────────────────

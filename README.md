@@ -176,7 +176,7 @@ cp .env.example .env
 
 | 変数 | デフォルト | 説明 |
 |---|---|---|
-| `STT_MODEL` | `whisper-1` | Whisper モデル名 |
+| `STT_MODEL` | `gpt-transcribe` | 音声認識モデル名（設定画面の値が優先） |
 | `SPEAKER_ID_URL` | *(空)* | speaker-id サービス URL（サーバー間通信用）。未設定で話者識別スキップ |
 | `SPEAKER_ID_BROWSER_URL` | *(空)* | speaker-id サービスへのブラウザアクセス URL（例: `http://raspberrypi:8082`）。設定すると Web UI のナビに話者登録・テストリンクが表示される |
 | `SPEAKER_ID_API_KEY` | *(空)* | Bearer トークン |

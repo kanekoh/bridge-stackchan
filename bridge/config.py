@@ -58,7 +58,8 @@ SPEAKER_ID_URL = os.getenv("SPEAKER_ID_URL", "")
 SPEAKER_ID_API_KEY = os.getenv("SPEAKER_ID_API_KEY", "")
 SPEAKER_ID_THRESHOLD = float(os.getenv("SPEAKER_ID_THRESHOLD", "0.75"))
 SPEAKER_ID_BROWSER_URL = os.getenv("SPEAKER_ID_BROWSER_URL", "")  # ブラウザからアクセスする URL（例: http://raspberrypi:8082）
-STT_MODEL = os.getenv("STT_MODEL", "whisper-1")
+# whisper-1 / gpt-4o(-mini)-transcribe は 2027-02-26 に停止する。gpt-transcribe が最速（約620ms）
+STT_MODEL = os.getenv("STT_MODEL", "gpt-transcribe")
 
 # LLM バックエンド切り替え
 LLM_BACKEND = os.getenv("LLM_BACKEND", "openai")  # "openclaw" or "openai"
@@ -72,6 +73,10 @@ OPENAI_RESPONSES_MAX_OUTPUT_TOKENS: int | None = int(_raw_or) if _raw_or.strip()
 # 会話用途では none で十分（tool呼び出しの精度低下は確認されていない）。
 # 空文字にすると reasoning パラメータ自体を送らず API 側のデフォルトに委ねる。
 OPENAI_RESPONSES_REASONING_EFFORT = os.getenv("OPENAI_RESPONSES_REASONING_EFFORT", "none")
+# 会話（purpose=chat）の処理優先度。"fast" で OpenAI の Fast モード（料金2倍）。
+# 通知・記憶・作曲は待たせても困らないため、ここを fast にしても通常のまま。
+# 実測（2026-12-01、開発機から gpt-5.6-luna・交互12回ずつ）: 中央値 2370→1722ms、p90 3081→1867ms。
+OPENAI_RESPONSES_SERVICE_TIER = os.getenv("OPENAI_RESPONSES_SERVICE_TIER", "default")
 OPENAI_RESPONSES_WEB_SEARCH = os.getenv("OPENAI_RESPONSES_WEB_SEARCH", "false").lower() == "true"
 OPENAI_RESPONSES_WEB_SEARCH_TOOL = os.getenv("OPENAI_RESPONSES_WEB_SEARCH_TOOL", "web_search_preview")
 # 実験: True にすると Pass 1 では request_web_search のみ提示し、LLM が必要と判断したときだけ
@@ -227,6 +232,7 @@ __all__ = [
     "SPEAKER_ID_BROWSER_URL", "STT_MODEL",
     "LLM_BACKEND", "OPENAI_RESPONSES_BASE_URL", "OPENAI_RESPONSES_MODEL",
     "OPENAI_RESPONSES_MAX_OUTPUT_TOKENS", "OPENAI_RESPONSES_REASONING_EFFORT",
+    "OPENAI_RESPONSES_SERVICE_TIER",
     "OPENAI_RESPONSES_WEB_SEARCH",
     "OPENAI_RESPONSES_WEB_SEARCH_TOOL", "OPENAI_RESPONSES_WEB_SEARCH_ON_DEMAND",
     "DISABLE_SESSION_HISTORY", "DISABLE_TOOLS",

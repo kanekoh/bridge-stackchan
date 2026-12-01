@@ -11,6 +11,7 @@ from bridge.config import (
     WEATHER_NOTIFY_RAIN, ISS_NOTIFY_ENABLED,
     GOOGLE_GEOLOCATION_API_KEY,
     OPENAI_RESPONSES_MODEL, STT_MODEL, OPENAI_RESPONSES_REASONING_EFFORT,
+    OPENAI_RESPONSES_SERVICE_TIER,
     DEVICE_HTTP_URL,
 )
 import bridge.core.db as _db_mod
@@ -154,6 +155,23 @@ _EDITABLE_SETTINGS = {
             {"value": "low",    "label": "low — 少し考える"},
             {"value": "medium", "label": "medium — 標準（API既定）"},
             {"value": "high",   "label": "high — じっくり考える"},
+        ],
+    },
+    "openai_responses_service_tier": {
+        "label": "会話を速くする（Fast モード）",
+        "description": (
+            "OpenAI の Fast モードで会話の返答を優先処理させます。料金は会話モデルの2倍です"
+            "（gpt-5.6-luna なら入力 $0.40・出力 $2.40 / 1Mトークン）。"
+            "開発機での実測（gpt-5.6-luna、交互に12回ずつ）は中央値 2.4秒→1.7秒、"
+            "遅い回（p90）が 3.1秒→1.9秒で、特に待たされる回が減ります。"
+            "効くのは会話だけで、通知・記憶・作曲は通常のままです。"
+            "混雑時は通常処理に落ちることがあり、その回は通常料金になります。"
+        ),
+        "env_fallback": lambda: OPENAI_RESPONSES_SERVICE_TIER,
+        "type": "select",
+        "options": [
+            {"value": "default", "label": "OFF — 通常（料金そのまま）"},
+            {"value": "fast",    "label": "ON — Fast（料金2倍・速く安定）"},
         ],
     },
     "stt_model": {
