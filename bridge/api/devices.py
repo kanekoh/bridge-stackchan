@@ -9,12 +9,13 @@ import httpx
 from fastapi import APIRouter, Form, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from bridge.config import DEVICE_HTTP_TIMEOUT, DEVICE_HTTP_URL, MQTT_DEVICE_ID, _JST
+from bridge.config import DEVICE_HTTP_TIMEOUT, DEVICE_HTTP_URL, _JST
 import bridge.core.db as _db_mod
 from bridge.core.db import (
     _db_lock, _get_setting, _get_display_tz, _get_all_family_members,
     _delete_family_relation, _fetch_family_relations, _save_family_relation,
 )
+from bridge.devices import registry as _registry
 from bridge.devices.mqtt import get_device_state, publish_device_set
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,48 @@ class DeviceSettingsUpdate(BaseModel):
     capture: bool | None = None
 
 
+# ── 台の登録簿 ───────────────────────────────────────────────────────────────
+# 台は device/state か音声が届いた時点で自動で登録される。ここでは呼び名・部屋・
+# 性格などを付けるだけ。id はファームの stackchanId なので変えられない。
+
+class DeviceUpdate(BaseModel):
+    name: str | None = Field(default=None, max_length=40)
+    room: str | None = Field(default=None, max_length=40)
+    home: str | None = Field(default=None, max_length=40)
+    persona: str | None = Field(default=None, max_length=1000)
+    http_url: str | None = Field(default=None, max_length=200)
+    enabled: bool | None = None
+
+
+def _device_view(d: dict) -> dict:
+    state = get_device_state(d["id"])
+    return {
+        **d,
+        "is_default": d["id"] == _registry.default_device_id(),
+        "online": bool(state),
+        "state_received_at": (state or {}).get("received_at"),
+    }
+
+
+@router.get("/api/devices")
+def api_devices():
+    """登録されている台の一覧。既定の台がまだ届いていなくても一覧には出す。"""
+    devices = _registry.list_devices()
+    default_id = _registry.default_device_id()
+    if not any(d["id"] == default_id for d in devices):
+        devices.insert(0, {"id": default_id, "name": "", "room": "", "home": "home", "persona": "",
+                           "http_url": "", "enabled": True, "first_seen_at": None, "last_seen_at": None})
+    return {"default_device_id": default_id, "devices": [_device_view(d) for d in devices]}
+
+
+@router.patch("/api/devices/{device_id}")
+def api_update_device(device_id: str, req: DeviceUpdate):
+    if not device_id.strip() or "/" in device_id or "+" in device_id or "#" in device_id:
+        raise HTTPException(status_code=422, detail="台の id に / + # は使えません（MQTT トピックになるため）")
+    d = _registry.update_device(device_id.strip(), **req.model_dump())
+    return _device_view(d)
+
+
 @router.get("/api/device/log")
 def api_device_log(limit: int = Query(default=200, le=500)):
     """スタックちゃんから受信したログを返す。ts_ms を表示用文字列に変換して返す。"""
@@ -70,20 +113,21 @@ def api_device_log(limit: int = Query(default=200, le=500)):
             "msg":         msg or "",
             "received_at": received_at[:19].replace("T", " "),
         })
-    return {"device_id": MQTT_DEVICE_ID, "timezone": _get_setting("location_timezone", "Asia/Tokyo"), "logs": entries}
+    return {"device_id": _registry.default_device_id(), "timezone": _get_setting("location_timezone", "Asia/Tokyo"), "logs": entries}
 
 
 @router.get("/api/device/state")
-def api_device_state():
-    """デバイスから直近30秒間隔で受信した device/state を返す。"""
-    state = get_device_state(MQTT_DEVICE_ID)
+def api_device_state(device_id: str = Query("")):
+    """デバイスから直近30秒間隔で受信した device/state を返す（device_id 省略で既定の台）。"""
+    dev = _registry.resolve_device_id(device_id)
+    state = get_device_state(dev)
     if state is None:
-        return {"available": False, "device_id": MQTT_DEVICE_ID}
-    return {"available": True, "device_id": MQTT_DEVICE_ID, **state}
+        return {"available": False, "device_id": dev}
+    return {"available": True, "device_id": dev, **state}
 
 
 @router.post("/api/device/settings")
-def api_device_settings(req: DeviceSettingsUpdate):
+def api_device_settings(req: DeviceSettingsUpdate, device_id: str = Query("")):
     """stackchan/{device}/device/set へ設定変更を publish する。未指定フィールドは送らない。"""
     for field_name in ("sleepStart", "sleepEnd"):
         value = getattr(req, field_name)
@@ -116,7 +160,7 @@ def api_device_settings(req: DeviceSettingsUpdate):
     if not sent:
         raise HTTPException(status_code=422, detail="送信する設定がありません")
 
-    publish_device_set(MQTT_DEVICE_ID, **sent)
+    publish_device_set(_registry.resolve_device_id(device_id), **sent)
     return {"ok": True, "sent": sent}
 
 
@@ -126,22 +170,35 @@ def api_device_settings(req: DeviceSettingsUpdate):
 # ブラウザから直に叩くと、UI が HTTPS のときに混在コンテンツで止められるため、
 # Bridge が代わりに取りに行く。
 
-def _device_http_base() -> str:
-    """デバイスの HTTP アドレス。UI（app_settings）が環境変数より優先。"""
-    base = (_get_setting("device_http_url", "") or DEVICE_HTTP_URL).strip().rstrip("/")
+def _device_http_base(device_id: str | None = None) -> str:
+    """デバイスの HTTP アドレス。
+
+    台ごとの登録（devices.http_url）が最優先。既定の台だけは、台を分ける前の
+    設定（UI の device_http_url → 環境変数 DEVICE_HTTP_URL）にも戻れる。
+    """
+    dev = _registry.resolve_device_id(device_id)
+    base = ""
+    try:
+        row = _registry.get_device(dev)
+        base = (row or {}).get("http_url") or ""
+    except Exception as e:
+        logger.debug("device http_url lookup failed: %s", e)
+    if not base and dev == _registry.default_device_id():
+        base = _get_setting("device_http_url", "") or DEVICE_HTTP_URL
+    base = base.strip().rstrip("/")
     if base and not base.startswith("http"):
         base = "http://" + base
     return base
 
 
 @router.get("/api/device/live")
-async def api_device_live():
+async def api_device_live(device_id: str = Query("")):
     """デバイスの GET /device をそのまま返す（しきい値調整用の短間隔ポーリング）。
 
     アドレス未設定や届かないときも 200 で available=false を返す。
     ポーリングのたびにエラーダイアログが出ると調整の邪魔になるため。
     """
-    base = _device_http_base()
+    base = _device_http_base(device_id)
     if not base:
         return {"available": False, "reason": "デバイスの HTTP アドレスが未設定です"}
     try:
@@ -155,7 +212,7 @@ async def api_device_live():
 
 
 @router.post("/api/device/wakeword")
-async def api_device_wakeword(req: DeviceSettingsUpdate):
+async def api_device_wakeword(req: DeviceSettingsUpdate, device_id: str = Query("")):
     """ウェイクワードの設定を送る。デバイスの HTTP を優先し、駄目なら MQTT に回す。
 
     登録ボタンやしきい値は、押してすぐ結果を見たい操作なので、
@@ -170,7 +227,7 @@ async def api_device_wakeword(req: DeviceSettingsUpdate):
     if not sent:
         raise HTTPException(status_code=422, detail="送信する設定がありません")
 
-    base = _device_http_base()
+    base = _device_http_base(device_id)
     if base:
         try:
             async with httpx.AsyncClient(timeout=DEVICE_HTTP_TIMEOUT) as client:
@@ -180,7 +237,7 @@ async def api_device_wakeword(req: DeviceSettingsUpdate):
         except Exception as e:
             logger.info("device HTTP 経由に失敗、MQTT に切り替えます: %s", e)
 
-    publish_device_set(MQTT_DEVICE_ID, **sent)
+    publish_device_set(_registry.resolve_device_id(device_id), **sent)
     return {"ok": True, "sent": sent, "transport": "mqtt"}
 
 
@@ -191,7 +248,7 @@ _CAMERA_FIELDS = (
 
 
 @router.post("/api/device/camera")
-async def api_device_camera(req: DeviceSettingsUpdate):
+async def api_device_camera(req: DeviceSettingsUpdate, device_id: str = Query("")):
     """カメラの設定を送る。ウェイクワードと同じく HTTP 優先・MQTT 退避。
 
     露出を変えて試し撮りする、という往復をするので、反映が最大30秒あとになる
@@ -204,7 +261,7 @@ async def api_device_camera(req: DeviceSettingsUpdate):
     if not sent and not shoot:
         raise HTTPException(status_code=422, detail="送信する設定がありません")
 
-    base = _device_http_base()
+    base = _device_http_base(device_id)
     if base:
         try:
             payload = dict(sent)
@@ -222,15 +279,16 @@ async def api_device_camera(req: DeviceSettingsUpdate):
             status_code=503,
             detail="試し撮りはデバイスの HTTP アドレスが必要です（写真ページの「いま撮って」は MQTT で動きます）",
         )
-    publish_device_set(MQTT_DEVICE_ID, **sent)
+    publish_device_set(_registry.resolve_device_id(device_id), **sent)
     return {"ok": True, "sent": sent, "transport": "mqtt",
             "note": "試し撮りは送っていません" if shoot else ""}
 
 
 @router.get("/api/device/metrics")
-def api_device_metrics(hours: int = Query(default=2, le=24)):
+def api_device_metrics(hours: int = Query(default=2, le=24), device_id: str = Query("")):
     """スタックちゃんから受信したメトリクス履歴を返す（最大 hours 時間分）。"""
     limit = hours * 60  # 60秒ごとなので hours*60 件が上限
+    dev = _registry.resolve_device_id(device_id)
     with _db_lock:
         rows = _db_mod._db_conn.execute(
             "SELECT ts_ms, heap_free, heap_min, psram_free,"
@@ -238,10 +296,10 @@ def api_device_metrics(hours: int = Query(default=2, le=24)):
             " FROM (SELECT * FROM device_metrics WHERE device_id=?"
             "       ORDER BY ts_ms DESC LIMIT ?)"
             " ORDER BY ts_ms ASC",
-            (MQTT_DEVICE_ID, limit),
+            (dev, limit),
         ).fetchall()
     return {
-        "device_id": MQTT_DEVICE_ID,
+        "device_id": dev,
         "points": [
             {
                 "ts_ms":          r[0],

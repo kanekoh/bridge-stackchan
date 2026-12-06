@@ -31,6 +31,7 @@ class _TimerInfo:
     session_key: str
     slack_channel: str | None  # 設定元が Slack の場合に発火後通知するチャンネル
     snooze_seconds: int | None  # スヌーズ秒数（None = スヌーズなし）
+    device_id: str | None = None  # 鳴らす台（頼まれた台。None なら既定の台）
 
 
 # ── Timer functions ────────────────────────────────────────────────────────────
@@ -69,7 +70,8 @@ async def _fire_timer(info: _TimerInfo) -> None:
     try:
         audio_url, streaming_url = await resolve_audio_url(clean_message, speaker_id)
         req_id = str(uuid.uuid4())
-        publish_speak(audio_url, streaming_url, clean_message, "timer", "normal", req_id, stackchan_expr)
+        publish_speak(audio_url, streaming_url, clean_message, "timer", "normal", req_id, stackchan_expr,
+                      device_id=info.device_id)
         logger.info("Timer fired: timer_id=%s label=%s expression=%s message=%s", info.timer_id, info.label, expression, clean_message[:60])
     except Exception as e:
         logger.error("Timer speak error: timer_id=%s error=%s", info.timer_id, e)
@@ -94,6 +96,7 @@ async def _fire_timer(info: _TimerInfo) -> None:
             session_key=info.session_key,
             slack_channel=info.slack_channel,
             snooze_seconds=None,
+            device_id=info.device_id,
         )
         logger.info("Timer snooze registered: original=%s snooze=%s", info.timer_id, snooze_id)
 
@@ -117,8 +120,12 @@ def _register_timer(
     session_key: str = "",
     slack_channel: str | None = None,
     snooze_seconds: int | None = None,
+    device_id: str | None = None,
 ) -> str:
-    """タイマーを登録して asyncio.Task を起動し、timer_id を返す。"""
+    """タイマーを登録して asyncio.Task を起動し、timer_id を返す。
+
+    device_id は鳴らす台。キッチンの台に頼んだタイマーはキッチンで鳴る。
+    """
     timer_id = str(uuid.uuid4())
     fire_at = datetime.now(_JST) + timedelta(seconds=seconds)
     info = _TimerInfo(
@@ -128,6 +135,7 @@ def _register_timer(
         session_key=session_key,
         slack_channel=slack_channel,
         snooze_seconds=snooze_seconds,
+        device_id=device_id,
     )
     task = asyncio.create_task(_run_timer(info))
     _active_timers[timer_id] = task

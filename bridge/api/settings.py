@@ -12,7 +12,8 @@ from bridge.config import (
     GOOGLE_GEOLOCATION_API_KEY,
     OPENAI_RESPONSES_MODEL, STT_MODEL, OPENAI_RESPONSES_REASONING_EFFORT,
     OPENAI_RESPONSES_SERVICE_TIER,
-    DEVICE_HTTP_URL,
+    CHAT_PROVIDER, CHAT_PROVIDER_MODEL, CHAT_PROVIDER_RPM, CHAT_PROVIDER_REASONING_EFFORT,
+    DEVICE_HTTP_URL, MQTT_DEVICE_ID,
 )
 import bridge.core.db as _db_mod
 from bridge.core.db import (
@@ -79,6 +80,15 @@ _STT_MODEL_OPTIONS = [
 ]
 
 _EDITABLE_SETTINGS = {
+    "default_device_id": {
+        "label": "既定の台",
+        "description": (
+            "台を名乗らない呼び出し（Slack・UI・カレンダーなどの通知、古いファームからの音声）が"
+            "向かう台の stackchanId。話しかけられた返事は、話しかけられた台が返します。"
+            "未設定なら環境変数 MQTT_DEVICE_ID。"
+        ),
+        "env_fallback": lambda: MQTT_DEVICE_ID,
+    },
     "device_http_url": {
         "label": "スタックちゃんの HTTP アドレス",
         "description": (
@@ -172,6 +182,54 @@ _EDITABLE_SETTINGS = {
         "options": [
             {"value": "default", "label": "OFF — 通常（料金そのまま）"},
             {"value": "fast",    "label": "ON — Fast（料金2倍・速く安定）"},
+        ],
+    },
+    "chat_provider": {
+        "label": "会話だけ速いプロバイダで返す",
+        "description": (
+            "会話の返事だけを OpenAI 以外の速いプロバイダで作ります。通知・記憶・作曲は OpenAI のままです。"
+            "開発機での実測（2026-12-06）は Cerebras gpt-oss-120b が雑談 0.5秒・道具込み 0.8〜1.0秒で、"
+            "OpenAI（Fast）の 1.2〜1.6秒・2.8〜3.5秒より速く、道具も確実に呼べました。"
+            "1分あたりの回数を超えそう・失敗した・Web 検索が要る、のどれかに当たった回は"
+            "自動で OpenAI が返します（会話の流れはつながったまま）。"
+            "API キーは環境変数（CEREBRAS_API_KEY / GROQ_API_KEY）に入れてください。"
+            "キーがなければ OFF と同じです。"
+        ),
+        "env_fallback": lambda: CHAT_PROVIDER,
+        "type": "select",
+        "options": [
+            {"value": "off",      "label": "OFF — OpenAI だけ（今まで通り）"},
+            {"value": "cerebras", "label": "Cerebras（推奨: gpt-oss-120b）"},
+            {"value": "groq",     "label": "Groq（gpt-oss-20b など。日本語がやや崩れる）"},
+        ],
+    },
+    "chat_provider_model": {
+        "label": "速いプロバイダのモデル",
+        "description": (
+            "Cerebras は gpt-oss-120b、Groq は openai/gpt-oss-20b が実測で一番まともでした。"
+            "qwen 系と Gemini は「タイマーをセットしたよ」と言いながら道具を呼ばない回があり不合格です。"
+        ),
+        "env_fallback": lambda: CHAT_PROVIDER_MODEL,
+    },
+    "chat_provider_rpm": {
+        "label": "速いプロバイダの1分あたりの回数",
+        "description": (
+            "1分間に送ってよいリクエスト数。プロバイダの上限に合わせます"
+            "（Cerebras の無料枠は 5、クレジットを買った Developer は 1000）。"
+            "道具を使う返事は2回分使うため、残りが2回を切ったらその回は OpenAI が返します。"
+        ),
+        "env_fallback": lambda: str(CHAT_PROVIDER_RPM),
+    },
+    "chat_provider_reasoning_effort": {
+        "label": "速いプロバイダの推論の深さ",
+        "description": "gpt-oss は low で十分でした（考えた分だけ遅くなります）。default はパラメータを送りません。",
+        "env_fallback": lambda: CHAT_PROVIDER_REASONING_EFFORT,
+        "type": "select",
+        "options": [
+            {"value": "low",     "label": "low（推奨）"},
+            {"value": "medium",  "label": "medium"},
+            {"value": "high",    "label": "high"},
+            {"value": "default", "label": "default — 送らない（qwen など）"},
         ],
     },
     "stt_model": {

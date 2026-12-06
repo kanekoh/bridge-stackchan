@@ -36,6 +36,7 @@ from bridge.features.weather.notify import (
     _fetch_iss_ephemeris, _get_sunset_utc, _calc_iss_passes, _iss_speak,
 )
 from bridge.llm.backends import chat_with_llm, build_instruction_parts, _resolve_model
+from bridge.llm.persona import _build_datetime_stamp
 import bridge.core.http as _http_mod
 
 router = APIRouter()
@@ -272,6 +273,8 @@ def api_debug_prompt(
         },
         "parts": [{"name": n, "text": t} for n, t in parts],
         "instructions": "\n\n".join(t for _, t in parts),
+        # 日時は毎分変わるため instructions に入れず、発言の先頭に付けて送っている（キャッシュのため）
+        "input_prefix": _build_datetime_stamp(),
     }
 
 
@@ -567,6 +570,13 @@ async def api_debug_rain_status():
         "nowcast":          _safe(results[1]),
         "amedas+openmeteo": ac,
     }
+
+
+@router.get("/api/debug/chat-provider")
+def api_debug_chat_provider():
+    """会話を速いプロバイダに送る経路の状況。直近1分の回数と、OpenAI に回した理由ごとの回数（起動後から）。"""
+    from bridge.llm import chat_provider
+    return chat_provider.status()
 
 
 @router.get("/api/debug/iss")

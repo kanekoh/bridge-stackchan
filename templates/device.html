@@ -6,7 +6,18 @@
 <h1 class="text-xl font-bold text-gray-800 mb-2">デバイス設定</h1>
 <p class="text-sm text-gray-500 mb-6">Stack-chan 本体の明るさ・音量・話者ID・挨拶・スリープ時間帯を変更します。反映はデバイス側でRAM即時・SD書き込みは非同期です。</p>
 
-<h2 class="text-sm font-semibold text-gray-500 uppercase tracking-wide mb-2">現在の状態</h2>
+<h2 class="text-sm font-semibold text-gray-500 uppercase tracking-wide mb-2">台</h2>
+<div class="bg-white rounded-lg border border-gray-200 p-5 mb-6 space-y-4">
+  <p class="text-xs text-gray-400">
+    台は MQTT の device/state か音声が届いた時点で自動で並びます（id はファームの stackchanId）。
+    話しかけられた返事はその台が返し、会話の流れも台ごとに分かれます。
+    呼び名と部屋を入れると、スタックちゃんが「自分はどこにいる、ほかに誰がいる」を知って話します。
+  </p>
+  <div id="deviceList" class="space-y-3"><p class="text-sm text-gray-400">読み込み中...</p></div>
+  <p class="text-xs text-gray-400">このページの下の操作（状態・設定・カメラ・ウェイクワード）は、選んでいる台に送られます。</p>
+</div>
+
+<h2 class="text-sm font-semibold text-gray-500 uppercase tracking-wide mb-2">現在の状態 <span id="currentDeviceLabel" class="normal-case text-gray-400"></span></h2>
 <div id="stateCard" class="bg-white rounded-lg border border-gray-200 p-5 mb-6">
   <p class="text-sm text-gray-400">読み込み中...</p>
 </div>
@@ -243,6 +254,13 @@
 
 {% block scripts %}
 <script>
+// 操作する台（?device=xxx）。空なら既定の台。
+let currentDevice = new URLSearchParams(location.search).get('device') || '';
+function devUrl(path) {
+  if (!currentDevice) return path;
+  return path + (path.includes('?') ? '&' : '?') + 'device_id=' + encodeURIComponent(currentDevice);
+}
+
 function esc(s) { return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 
 function agoLabel(iso) {
@@ -258,7 +276,7 @@ function agoLabel(iso) {
 async function loadState() {
   const el = document.getElementById('stateCard');
   try {
-    const d = await apiFetch('/api/device/state');
+    const d = await apiFetch(devUrl('/api/device/state'));
     if (!d.available) {
       el.innerHTML = `<p class="text-sm text-gray-400">デバイスからの状態受信待ちです（30秒間隔で送信されます）。</p>`;
       return;
@@ -326,7 +344,7 @@ async function submitSettings() {
   }
 
   try {
-    await apiFetch('/api/device/settings', {
+    await apiFetch(devUrl('/api/device/settings'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -342,7 +360,7 @@ async function submitSettings() {
 async function setServoTest(axis) {
   const msg = document.getElementById('servoTestMsg');
   try {
-    await apiFetch('/api/device/settings', {
+    await apiFetch(devUrl('/api/device/settings'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ servoTest: axis }),
@@ -359,7 +377,7 @@ async function restartDevice() {
   if (!confirm('デバイスを今すぐ再起動しますか？')) return;
   const msg = document.getElementById('restartMsg');
   try {
-    await apiFetch('/api/device/settings', {
+    await apiFetch(devUrl('/api/device/settings'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ restart: true }),
@@ -393,7 +411,7 @@ function renderCamera(state) {
 async function sendCamera(payload) {
   const msg = document.getElementById('cameraMsg');
   try {
-    const res = await apiFetch('/api/device/camera', {
+    const res = await apiFetch(devUrl('/api/device/camera'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -497,7 +515,7 @@ function renderChart() {
 
 async function pollDevice() {
   try {
-    const d = await apiFetch('/api/device/live');
+    const d = await apiFetch(devUrl('/api/device/live'));
     if (!d.available) {
       document.getElementById('wwMeterMsg').textContent = 'デバイスに届きません: ' + (d.reason || '');
       return;
@@ -518,7 +536,7 @@ function togglePolling() {
 
 async function sendWakeWord(payload) {
   try {
-    const res = await apiFetch('/api/device/wakeword', {
+    const res = await apiFetch(devUrl('/api/device/wakeword'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -555,10 +573,12 @@ async function sendThreshold(value) {
 
 async function saveDeviceUrl() {
   const url = document.getElementById('wwDeviceUrl').value.trim();
-  const body = new FormData();
-  body.append('value', url);
   try {
-    await apiFetch('/api/settings/device_http_url', { method: 'PUT', body });
+    // アドレスは台ごとに持つ（既定の台も含めて台の登録に保存する）
+    await apiFetch('/api/devices/' + encodeURIComponent(currentDevice || defaultDeviceId), {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ http_url: url }),
+    });
     wwSetMsg('✅ アドレスを保存しました');
     pollDevice();
   } catch (e) {
@@ -568,12 +588,82 @@ async function saveDeviceUrl() {
 
 async function loadDeviceUrl() {
   try {
-    const d = await apiFetch('/api/device/live');
+    const d = await apiFetch(devUrl('/api/device/live'));
     if (d.url) document.getElementById('wwDeviceUrl').value = d.url;
     if (d.available) { renderWakeWord(d.state); renderCamera(d.state); }
   } catch (e) { /* アドレス未設定のときは何も出さない */ }
 }
 
+// ── 台の一覧 ──────────────────────────────────────────────────────────────
+let defaultDeviceId = '';
+
+function deviceCard(d, selected) {
+  const id = esc(d.id);
+  const status = d.online
+    ? `<span class="text-green-600">● 受信中</span>`
+    : `<span class="text-gray-400">○ ${d.last_seen_at ? esc(agoLabel(d.last_seen_at)) + 'に受信' : '未受信'}</span>`;
+  return `
+    <div class="border ${selected ? 'border-blue-400 bg-blue-50' : 'border-gray-200'} rounded p-3 space-y-2">
+      <div class="flex items-center justify-between gap-2 flex-wrap">
+        <div class="text-sm">
+          <span class="font-mono text-gray-700">${id}</span>
+          ${d.is_default ? '<span class="ml-1 text-xs bg-gray-100 text-gray-600 rounded px-1">既定</span>' : ''}
+          <span class="ml-2 text-xs">${status}</span>
+        </div>
+        ${selected
+          ? '<span class="text-xs text-blue-600">操作中</span>'
+          : `<a href="?device=${encodeURIComponent(d.id)}" class="text-xs text-blue-600 hover:underline">この台を操作</a>`}
+      </div>
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+        <input data-dev="${id}" data-k="name" value="${esc(d.name)}" placeholder="呼び名（例: キッチンの子）"
+          class="border border-gray-300 rounded px-2 py-1 text-sm">
+        <input data-dev="${id}" data-k="room" value="${esc(d.room)}" placeholder="部屋（例: キッチン）"
+          class="border border-gray-300 rounded px-2 py-1 text-sm">
+        <input data-dev="${id}" data-k="home" value="${esc(d.home)}" placeholder="家（既定: home）"
+          class="border border-gray-300 rounded px-2 py-1 text-sm">
+      </div>
+      <textarea data-dev="${id}" data-k="persona" rows="2" placeholder="この台だけの性格・口調（空なら共通のまま）"
+        class="w-full border border-gray-300 rounded px-2 py-1 text-sm">${esc(d.persona)}</textarea>
+      <div class="flex items-center gap-3">
+        <label class="text-xs text-gray-500"><input type="checkbox" data-dev="${id}" data-k="enabled" ${d.enabled ? 'checked' : ''}> 使う（全台への通知に含める）</label>
+        <button onclick="saveDevice('${id}')" class="ml-auto bg-blue-500 hover:bg-blue-600 text-white text-xs px-3 py-1 rounded">保存</button>
+        <span id="devMsg-${id}" class="text-xs"></span>
+      </div>
+    </div>`;
+}
+
+async function loadDevices() {
+  const el = document.getElementById('deviceList');
+  try {
+    const d = await apiFetch('/api/devices');
+    defaultDeviceId = d.default_device_id;
+    const current = currentDevice || defaultDeviceId;
+    el.innerHTML = d.devices.map(x => deviceCard(x, x.id === current)).join('');
+    const me = d.devices.find(x => x.id === current);
+    document.getElementById('currentDeviceLabel').textContent =
+      '— ' + (me && me.name ? `${me.name}（${current}）` : current);
+  } catch (e) {
+    el.innerHTML = `<p class="text-sm text-red-500">読み込み失敗: ${esc(e.message)}</p>`;
+  }
+}
+
+async function saveDevice(id) {
+  const body = {};
+  document.querySelectorAll(`[data-dev="${CSS.escape(id)}"]`).forEach(el => {
+    body[el.dataset.k] = el.type === 'checkbox' ? el.checked : el.value;
+  });
+  const msg = document.getElementById('devMsg-' + id);
+  try {
+    await apiFetch('/api/devices/' + encodeURIComponent(id), {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    msg.textContent = '✅ 保存しました'; msg.className = 'text-xs text-green-600';
+  } catch (e) {
+    msg.textContent = '❌ ' + e.message; msg.className = 'text-xs text-red-500';
+  }
+}
+
+loadDevices();
 loadDeviceUrl();
 
 loadState();

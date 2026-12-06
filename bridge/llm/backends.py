@@ -15,6 +15,7 @@ from bridge.core.db import (
 )
 from bridge.llm.persona import (
     _build_datetime_context, _build_location_context, _build_birthday_context,
+    _build_datetime_stamp, DATETIME_RULE,
     _build_family_context, _build_memory_context,
 )
 
@@ -166,7 +167,8 @@ def build_instruction_parts(
     """
     parts: list[tuple[str, str]] = [
         ("system_prompt", _STACKCHAN_SYSTEM_PROMPT),
-        ("datetime", _build_datetime_context()),
+        # 日時の値そのものは発言の先頭に付ける（キャッシュを壊さないため。persona.DATETIME_RULE 参照）
+        ("datetime_rule", DATETIME_RULE),
     ]
     fam = _build_family_context()
     if fam:
@@ -191,6 +193,26 @@ def build_instruction_parts(
     if system_prompt_append:
         parts.append(("system_prompt_append", system_prompt_append))
     return parts
+
+
+def function_tools(use_functions: bool) -> list[dict]:
+    """会話で LLM に渡す自前の道具（Responses 形式）。Web 検索は経路ごとに足す。
+
+    OpenAI と Chat Completions（chat_provider）の両方が同じものを渡すため、ここに集める。
+    """
+    if not use_functions or _cfg_val("DISABLE_TOOLS"):
+        return []
+    main_mod = _get_main()
+    tools: list[dict] = []
+    for name in ("_TIMER_TOOLS", "_WEATHER_TOOLS"):
+        tools.extend(getattr(main_mod, name, []))
+    if _cfg_val("CALENDAR_ENABLED"):
+        tools.extend(getattr(main_mod, "_CALENDAR_TOOLS", []))
+    for name in ("_MESSAGE_TOOLS", "_MEMORY_TOOLS", "_SONG_TOOLS", "_CAPTURE_TOOLS"):
+        tools.extend(getattr(main_mod, name, []))
+    if _cfg_val("P2PQUAKE_ENABLED"):
+        tools.extend(getattr(main_mod, "_ALERT_TOOLS", []))
+    return tools
 
 
 class LLMBackend(Protocol):
@@ -335,18 +357,18 @@ class OpenAIResponsesBackend:
         notify_context: dict | None,
         use_functions: bool,
         purpose: str = "chat",
+        *,
+        input_items: list | None = None,
     ) -> str:
+        """input_items を渡すと履歴を OpenAI に預けない（previous_response_id を読まず保存もしない）。
+
+        会話の流れを自前で持つ経路（chat_provider）が、履歴・今回の発言・途中までの道具の
+        呼び出しと結果を Responses の input にして渡す。日時の付与も呼び出し側で済んでいる。
+        """
+        stateless = input_items is not None
         main_mod = _get_main()
         _http_client = getattr(main_mod, "_http_client", None)
         _handle_function_calls = getattr(main_mod, "_handle_function_calls", None)
-        _TIMER_TOOLS = getattr(main_mod, "_TIMER_TOOLS", [])
-        _WEATHER_TOOLS = getattr(main_mod, "_WEATHER_TOOLS", [])
-        _CALENDAR_TOOLS = getattr(main_mod, "_CALENDAR_TOOLS", [])
-        _MESSAGE_TOOLS = getattr(main_mod, "_MESSAGE_TOOLS", [])
-        _ALERT_TOOLS = getattr(main_mod, "_ALERT_TOOLS", [])
-        _MEMORY_TOOLS = getattr(main_mod, "_MEMORY_TOOLS", [])
-        _SONG_TOOLS = getattr(main_mod, "_SONG_TOOLS", [])
-        _CAPTURE_TOOLS = getattr(main_mod, "_CAPTURE_TOOLS", [])
         _REQUEST_WEB_SEARCH_TOOL = getattr(main_mod, "_REQUEST_WEB_SEARCH_TOOL", None)
 
         OPENAI_RESPONSES_BASE_URL = _cfg_val("OPENAI_RESPONSES_BASE_URL")
@@ -358,8 +380,6 @@ class OpenAIResponsesBackend:
         OPENAI_RESPONSES_WEB_SEARCH = _cfg_val("OPENAI_RESPONSES_WEB_SEARCH")
         OPENAI_RESPONSES_WEB_SEARCH_ON_DEMAND = _cfg_val("OPENAI_RESPONSES_WEB_SEARCH_ON_DEMAND")
         OPENAI_RESPONSES_WEB_SEARCH_TOOL = _cfg_val("OPENAI_RESPONSES_WEB_SEARCH_TOOL")
-        CALENDAR_ENABLED = _cfg_val("CALENDAR_ENABLED")
-        P2PQUAKE_ENABLED = _cfg_val("P2PQUAKE_ENABLED")
         DISABLE_SESSION_HISTORY = _cfg_val("DISABLE_SESSION_HISTORY")
         DISABLE_TOOLS = _cfg_val("DISABLE_TOOLS")
         SESSION_SUMMARY_THRESHOLD = _cfg_val("SESSION_SUMMARY_THRESHOLD")
@@ -371,6 +391,10 @@ class OpenAIResponsesBackend:
         }
 
         user_input: str | list = f"[話者: {speaker}] {text}" if speaker else text
+        # 毎分変わる日時は instructions ではなく発言の先頭へ。手前がすべてキャッシュに乗る
+        user_input = f"{_build_datetime_stamp()}\n{user_input}"
+        if stateless:
+            user_input = list(input_items or [])
 
         # _handle_function_calls から enable_web_search フラグを書き戻すため、ここで必ず辞書化する
         notify_ctx: dict = notify_context if notify_context is not None else {}
@@ -382,7 +406,7 @@ class OpenAIResponsesBackend:
         )]
 
         session = _get_session_data(session_key) if session_key else _SessionData(None, 0, 0, None)
-        previous_response_id = session.response_id if not DISABLE_SESSION_HISTORY else None
+        previous_response_id = session.response_id if not (DISABLE_SESSION_HISTORY or stateless) else None
 
         # 日付が変わったら会話チェーンを切る。
         # instructions は毎回作り直され、previous_response_id を使っても
@@ -403,21 +427,7 @@ class OpenAIResponsesBackend:
                 f"【過去の会話の要約】\n{session.summary}"
             )
 
-        tools = list(_TIMER_TOOLS) if (use_functions and not DISABLE_TOOLS) else []
-        if use_functions and not DISABLE_TOOLS:
-            tools.extend(_WEATHER_TOOLS)
-        if use_functions and CALENDAR_ENABLED and not DISABLE_TOOLS:
-            tools.extend(_CALENDAR_TOOLS)
-        if use_functions and not DISABLE_TOOLS:
-            tools.extend(_MESSAGE_TOOLS)
-        if use_functions and not DISABLE_TOOLS:
-            tools.extend(_MEMORY_TOOLS)
-        if use_functions and not DISABLE_TOOLS:
-            tools.extend(_SONG_TOOLS)
-        if use_functions and not DISABLE_TOOLS:
-            tools.extend(_CAPTURE_TOOLS)
-        if use_functions and P2PQUAKE_ENABLED and not DISABLE_TOOLS:
-            tools.extend(_ALERT_TOOLS)
+        tools = function_tools(use_functions)
         # use_functions=False は「道具なしで一言返す」意味なので Web 検索も付けない。
         # 通知の一言生成に検索は不要で、非対応モデルでは 400 の原因にもなる。
         if (
@@ -546,7 +556,7 @@ class OpenAIResponsesBackend:
                 if not reply_text:
                     raise RuntimeError(f"OpenAI Responses response に返答テキストが見つかりません: {data}")
 
-                if session_key:
+                if session_key and not stateless:
                     new_in  = session.char_count_in  + len(text)
                     new_out = session.char_count_out + len(reply_text)
                     _save_session(
@@ -628,6 +638,14 @@ async def chat_with_llm(
     purpose: "notify" にすると通知用の安いモデルを使う（地震・天気・タイマーなど）
     """
     LLM_BACKEND = _cfg_val("LLM_BACKEND")
+    if LLM_BACKEND == "openai":
+        # 会話だけ速いプロバイダ（Cerebras など）に送る設定なら、履歴を自前で持つ経路へ
+        from bridge.llm import chat_provider
+        cfg = chat_provider.resolve_config()
+        if cfg is not None:
+            return await chat_provider.chat(
+                cfg, text, speaker, system_prompt_append, session_key, notify_context, use_functions, purpose,
+            )
     backend = _BACKENDS.get(LLM_BACKEND)
     if backend is None:
         raise ValueError(f"Unknown LLM_BACKEND: {LLM_BACKEND!r}")

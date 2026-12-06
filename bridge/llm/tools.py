@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 
 from bridge.config import DISABLE_TOOLS, _JST
@@ -328,15 +329,50 @@ _REQUEST_WEB_SEARCH_TOOL = {
 
 # ── Tool implementations ───────────────────────────────────────────────────────
 
+# 天気の取得（Open-Meteo）は本番で 1回 0.86 秒かかり、その間スタックちゃんは黙っている。
+# 10 分以内に聞き直されたら覚えている結果を返す。何日先を聞かれても使い回せるよう、
+# 取得は常に最大の 7 日分で行い、返すときに切り出す。
+_WEATHER_CACHE_TTL_SEC = 600
+_WEATHER_MAX_DAYS = 7
+_weather_cache: dict[tuple, tuple[float, dict]] = {}
+
+
+def _slice_weather(full: dict, forecast_days: int) -> dict:
+    """7 日分の結果から、聞かれた日数ぶん（今日を含めて forecast_days + 1 日）を返す。"""
+    result = {k: v for k, v in full.items() if k != "forecast"}
+    if forecast_days > 0 and "forecast" in full:
+        result["forecast"] = full["forecast"][: forecast_days + 1]
+    return result
+
+
 async def _tool_get_weather(args: dict) -> dict:
     """天気ツールの実装: Open-Meteo で天気を取得して LLM が読みやすい形式で返す。"""
+    _get_setting = sys.modules["main"]._get_setting
+    location_name: str = (args.get("location") or "").strip()
+    forecast_days: int = min(max(int(args.get("forecast_days", 3)), 0), _WEATHER_MAX_DAYS)
+
+    # 設置場所の天気は、設置場所が変わったら別物として扱う
+    key = (location_name,) if location_name else (
+        "", _get_setting("location_lat", ""), _get_setting("location_lon", ""),
+    )
+    hit = _weather_cache.get(key)
+    if hit and time.monotonic() - hit[0] < _WEATHER_CACHE_TTL_SEC:
+        logger.info("Function call get_weather: cache hit location=%s days=%d",
+                    hit[1].get("location"), forecast_days)
+        return _slice_weather(hit[1], forecast_days)
+
+    full = await _fetch_weather(location_name, _WEATHER_MAX_DAYS)
+    if full.get("status") == "ok":
+        _weather_cache[key] = (time.monotonic(), full)
+    return _slice_weather(full, forecast_days)
+
+
+async def _fetch_weather(location_name: str, forecast_days: int) -> dict:
+    """Open-Meteo（場所名があれば Nominatim で座標を引いてから）で天気を取る。"""
     _main = sys.modules["main"]
     _http_client = _main._http_client
     _get_setting = _main._get_setting
     _WMO_DESC = _main._WMO_DESC
-
-    location_name: str = args.get("location", "")
-    forecast_days: int = min(max(int(args.get("forecast_days", 3)), 0), 7)
 
     if location_name:
         # 場所名 → Nominatim でジオコーディング
@@ -555,7 +591,7 @@ async def _tool_recall(args: dict, notify_context: dict) -> dict:
     }
 
 
-async def _tool_take_photo(args: dict) -> dict:
+async def _tool_take_photo(args: dict, notify_context: dict | None = None) -> dict:
     """写真を撮って保存する。**画像は外部に送らない。**
 
     家の中（子どもや来客が写る）の写真を外部の事業者に渡さない、という方針。
@@ -565,7 +601,10 @@ async def _tool_take_photo(args: dict) -> dict:
     from bridge.features.capture import requests as _requests
 
     try:
-        result = await _requests.request_capture(reason="llm")
+        # 撮るのは話しかけられた台（その台の目で撮る）
+        result = await _requests.request_capture(
+            reason="llm", device_id=(notify_context or {}).get("device_id") or "",
+        )
     except Exception as e:
         logger.error("Function call take_photo failed: %s: %s", type(e).__name__, e)
         return {"status": "error", "message": f"写真を撮れませんでした: {e}"}
@@ -748,6 +787,7 @@ async def _execute_tool(name: str, args: dict, notify_context: dict) -> dict:
             session_key=notify_context.get("session_key", ""),
             slack_channel=notify_context.get("slack_channel"),
             snooze_seconds=args.get("snooze_seconds"),
+            device_id=notify_context.get("device_id"),
         )
         logger.info(
             "Function call set_timer: label=%s seconds=%s timer_id=%s",
@@ -780,7 +820,7 @@ async def _execute_tool(name: str, args: dict, notify_context: dict) -> dict:
             "query": query,
         }
     if name == "take_photo":
-        return await _tool_take_photo(args)
+        return await _tool_take_photo(args, notify_context)
     if name == "play_song":
         return await _tool_play_song(args)
     if name == "list_songs":

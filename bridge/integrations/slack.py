@@ -9,6 +9,7 @@ import sys
 import uuid
 from datetime import datetime, timedelta
 
+import bridge.devices.registry as _device_registry
 from bridge.config import (
     _JST,
     SLACK_BOT_TOKEN, SLACK_APP_TOKEN, MQTT_DEVICE_ID,
@@ -28,7 +29,7 @@ async def _slack_handle_mention(event: dict, say) -> None:
     channel = event["channel"]
     user = event.get("user", "")
     # 音声会話・/speak と同じスレッドを共有し、記憶が繋がるようにする
-    session_key = MQTT_DEVICE_ID
+    session_key = _device_registry.default_device_id()
     sys.modules["main"]._record_slack_user(user)
     sender_name = sys.modules["main"]._resolve_display_name(user, "")
     logger.info("Slack mention: channel=%s sender=%s text=%s", channel, sender_name or "(unknown)", text[:60])
@@ -96,8 +97,10 @@ async def _slack_handle_dm(event: dict, say) -> None:
 
 async def _deliver_pending_messages_after(
     main_reply: str, source: str, priority: str, session_key: str = "", speaker: str | None = None,
+    device_id: str | None = None,
 ) -> None:
     """メイン返答の再生推定時間後に未読伝言を MQTT で届ける。
+    device_id は話しかけられた台。伝言はその台が「そういえば」と続けて話す。
     日本語の平均読み上げ速度 ~5.5文字/秒 + バッファ3秒で待機する。
     宛先付きの伝言は、話者が宛先本人と一致する場合のみ届ける。
     """
@@ -127,7 +130,7 @@ async def _deliver_pending_messages_after(
                 prompt,
                 system_prompt_append="",
                 session_key=session_key,
-                notify_context={"session_key": session_key, "slack_channel": None},
+                notify_context={"session_key": session_key, "slack_channel": None, "device_id": device_id},
                 use_functions=False,
             )
         except Exception as e:
@@ -139,7 +142,8 @@ async def _deliver_pending_messages_after(
         try:
             audio_url, streaming_url = await sys.modules["main"].resolve_audio_url(clean_reply, speaker_id)
             req_id = str(uuid.uuid4())
-            sys.modules["main"].publish_speak(audio_url, streaming_url, clean_reply, source, priority, req_id, stackchan_expr)
+            sys.modules["main"].publish_speak(audio_url, streaming_url, clean_reply, source, priority, req_id,
+                                              stackchan_expr, device_id=device_id)
             sys.modules["main"]._mark_message_delivered(msg["id"])
             logger.info("Message delivered: id=%d text=%s", msg["id"], clean_reply[:60])
             await _notify_message_delivered(msg)
@@ -286,7 +290,7 @@ async def _slack_handle_speak(ack, body: dict, respond) -> None:
     user_id = body.get("user_id", "")
     sender_name = sys.modules["main"]._resolve_display_name(user_id, body.get("user_name") or "だれか")
     # ingest-audio と同じセッションを共有することで、音声会話と Slack /speak の記憶が繋がる
-    session_key = MQTT_DEVICE_ID
+    session_key = _device_registry.default_device_id()
     logger.info("Slack /speak: channel=%s sender=%s session=%s text=%s", channel_id, sender_name, session_key, text[:60])
 
     try:

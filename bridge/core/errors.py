@@ -31,14 +31,18 @@ async def _deliver_error_reply(
     priority: str,
     req_id: str,
     mode: str,
+    device_id: str | None = None,
 ) -> dict:
-    """Speak an error message via MQTT (async) or return audioUrl (sync)."""
+    """Speak an error message via MQTT (async) or return audioUrl (sync).
+
+    device_id は話しかけられた台（省くと既定の台）。
+    """
     audio_url, streaming_url = await resolve_audio_url(error_reply)
     if mode != "sync":
         # Look up publish_speak from main at call time to avoid circular import
         main_mod = sys.modules.get("main")
         publish_speak = getattr(main_mod, "publish_speak")
-        publish_speak(audio_url, streaming_url, error_reply, source, priority, req_id)
+        publish_speak(audio_url, streaming_url, error_reply, source, priority, req_id, device_id=device_id)
         return {"requestId": req_id}
     resp: dict = {"requestId": req_id, "reply": error_reply, "audioUrl": audio_url}
     if streaming_url:

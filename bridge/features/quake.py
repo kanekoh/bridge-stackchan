@@ -280,9 +280,14 @@ async def _p2p_speak(text: str, source: str, priority: str) -> None:
     _, clean_text = _main._parse_expression(text)
     speaker_id, stackchan_expr = _main._resolve_expression("neutral")
     audio_url, stream_url = await _main.resolve_audio_url(clean_text, speaker_id)
-    _main.publish_speak(audio_url, stream_url, clean_text,
-                  source=source, priority=priority,
-                  request_id=str(uuid.uuid4()), expression=stackchan_expr)
+    # 防災通知は、この家にいる全台で鳴らす（どの部屋にいても聞こえるように）。
+    # 別の家（実家など）の台は地域が違うので鳴らさない。
+    from bridge.devices import registry as _registry
+    for device_id in _registry.speak_targets(home=_registry.default_home()):
+        _main.publish_speak(audio_url, stream_url, clean_text,
+                      source=source, priority=priority,
+                      request_id=str(uuid.uuid4()), expression=stackchan_expr,
+                      device_id=device_id)
 
 
 async def _handle_earthquake(data: dict) -> None:

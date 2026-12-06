@@ -7,9 +7,10 @@ from datetime import datetime
 import paho.mqtt.client as mqtt
 
 import bridge.core.db as _db_mod
+import bridge.devices.registry as _registry
 from bridge.config import (
     MQTT_BROKER, MQTT_PORT, MQTT_USERNAME, MQTT_PASSWORD,
-    MQTT_TLS, MQTT_DEVICE_ID, MQTT_QOS, MQTT_ACK_TIMEOUT,
+    MQTT_TLS, MQTT_QOS, MQTT_ACK_TIMEOUT,
     _JST,
 )
 
@@ -55,11 +56,12 @@ class _MqttConnection:
         def on_connect(client, userdata, flags, reason_code, properties):
             if reason_code == 0:
                 client.subscribe("stackchan/ack", qos=MQTT_QOS)
-                client.subscribe(f"stackchan/{MQTT_DEVICE_ID}/log", qos=MQTT_QOS)
-                client.subscribe(f"stackchan/{MQTT_DEVICE_ID}/metrics", qos=MQTT_QOS)
-                client.subscribe(f"stackchan/{MQTT_DEVICE_ID}/device/state", qos=MQTT_QOS)
-                logger.info("MQTT (re)connected, subscribed to ack + %s/log + %s/metrics + %s/device/state qos=%d",
-                            MQTT_DEVICE_ID, MQTT_DEVICE_ID, MQTT_DEVICE_ID, MQTT_QOS)
+                # 台が何台あっても受け取れるよう + で購読する（知らない台は届いた時点で登録）
+                client.subscribe("stackchan/+/log", qos=MQTT_QOS)
+                client.subscribe("stackchan/+/metrics", qos=MQTT_QOS)
+                client.subscribe("stackchan/+/device/state", qos=MQTT_QOS)
+                logger.info("MQTT (re)connected, subscribed to ack + +/log + +/metrics + +/device/state qos=%d",
+                            MQTT_QOS)
                 connected.set()
             else:
                 logger.error("MQTT connect failed: reason_code=%s", reason_code)
@@ -136,6 +138,7 @@ class _MqttConnection:
                 data = json.loads(raw)
                 data["received_at"] = datetime.now(_JST).isoformat()
                 _device_state[device_id] = data
+                _registry.touch(device_id)
                 logger.debug("device_state stored: device=%s data=%s", device_id, data)
             except Exception as e:
                 logger.warning("device_state store error: %s", e)
@@ -230,9 +233,13 @@ def publish_speak(
     priority: str,
     request_id: str,
     expression: str = "neutral",
+    device_id: str | None = None,
 ) -> None:
-    """Publish MQTT speak event to Stack-chan."""
-    topic = f"stackchan/{MQTT_DEVICE_ID}/speak"
+    """Publish MQTT speak event to Stack-chan.
+
+    device_id を省くと既定の台へ。話しかけられた台に返すときは必ず渡すこと。
+    """
+    topic = f"stackchan/{_registry.resolve_device_id(device_id)}/speak"
     msg: dict = {
         "type": "speak",
         "audioUrl": audio_url,
@@ -264,7 +271,7 @@ def publish_capture(
 
     種類ごとにトピックを分けず、1本に type を載せる（将来 audio などを足しやすい）。
     """
-    topic = f"stackchan/{device_id or MQTT_DEVICE_ID}/capture"
+    topic = f"stackchan/{_registry.resolve_device_id(device_id)}/capture"
     msg: dict = {"type": kind, "requestId": request_id}
     if reason:
         msg["reason"] = reason

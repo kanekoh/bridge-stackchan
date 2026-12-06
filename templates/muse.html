@@ -1,0 +1,191 @@
+{% extends "base.html" %}
+{% block title %}Muse{% endblock %}
+{% block nav_muse %}font-semibold text-blue-600{% endblock %}
+
+{% block content %}
+<div class="flex items-center justify-between mb-2">
+  <h1 class="text-xl font-bold text-gray-800">Muse</h1>
+  <span id="lastAccess" class="text-xs text-gray-400"></span>
+</div>
+<p class="text-sm text-gray-500 mb-6">
+  Muse（Meta AI のエージェント）への依頼と、見張ってもらう対象。Muse は Cloudflare 経由で取りに来ます。
+  Muse からの知らせは伝言としてスタックちゃんが伝えます。
+</p>
+<div id="tokenWarn" class="hidden mb-4 rounded-lg border border-orange-200 bg-orange-50 text-orange-700 text-sm p-3">
+  MUSE_API_TOKEN が設定されていないため、Muse は今つながれません（.env に設定して再起動してください）。
+</div>
+
+<!-- 依頼 -->
+<section class="mb-8">
+  <div class="flex items-center justify-between mb-3">
+    <h2 class="font-semibold text-gray-700">依頼</h2>
+    <div class="flex gap-2" id="reqTabs"></div>
+  </div>
+  <form id="reqForm" class="bg-white rounded-lg border border-gray-200 p-4 mb-3 flex flex-col gap-2">
+    <textarea id="reqContent" rows="2" maxlength="1000" placeholder="Muse に頼むこと（例: 来月の地元のイベントを調べて）"
+              class="w-full border border-gray-300 rounded px-3 py-2 text-sm"></textarea>
+    <div class="flex gap-2 items-center">
+      <label class="text-sm text-gray-500">頼んだ人</label>
+      <select id="reqBy" class="border border-gray-300 rounded px-2 py-1 text-sm"></select>
+      <button type="submit" class="ml-auto bg-blue-500 hover:bg-blue-600 text-white text-sm px-4 py-1.5 rounded">依頼する</button>
+    </div>
+  </form>
+  <div id="reqList" class="space-y-2"></div>
+  <p id="reqEmpty" class="hidden text-center text-gray-400 py-6 text-sm">依頼はありません</p>
+</section>
+
+<!-- 対象 -->
+<section class="mb-8">
+  <h2 class="font-semibold text-gray-700 mb-1">見張ってもらう対象</h2>
+  <p class="text-xs text-gray-400 mb-3">対象と条件は Muse と話して決め、Muse が書き込みます。ここでは「みる／みない」を切り替えます。</p>
+  <div id="targetList" class="space-y-2 mb-3"></div>
+  <p id="targetEmpty" class="hidden text-center text-gray-400 py-4 text-sm">対象はまだありません</p>
+  <form id="targetForm" class="flex gap-2">
+    <input id="targetName" maxlength="100" placeholder="名前だけで追加（条件は Muse が書く）"
+           class="flex-1 border border-gray-300 rounded px-3 py-1.5 text-sm">
+    <button type="submit" class="bg-gray-100 hover:bg-gray-200 text-gray-700 text-sm px-4 py-1.5 rounded">追加</button>
+  </form>
+</section>
+
+<!-- Muse からの伝言 -->
+<section>
+  <h2 class="font-semibold text-gray-700 mb-3">Muse からの伝言</h2>
+  <div id="msgList" class="space-y-2"></div>
+  <p id="msgEmpty" class="hidden text-center text-gray-400 py-4 text-sm">まだありません</p>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  const STATUS_LABEL = {unconfirmed: '未確認', in_progress: '処理中', done: '完了', cancelled: 'キャンセル'};
+  const STATUS_STYLE = {
+    unconfirmed: 'bg-orange-50 text-orange-600', in_progress: 'bg-blue-50 text-blue-600',
+    done: 'bg-green-50 text-green-600', cancelled: 'bg-gray-100 text-gray-500',
+  };
+  const TABS = [['open', '未完了'], ['all', 'すべて']];
+  let reqTab = 'open';
+
+  function esc(s) { return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+  function fmtDate(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    return d.toLocaleDateString('ja-JP') + ' ' + d.toLocaleTimeString('ja-JP', {hour:'2-digit', minute:'2-digit'});
+  }
+
+  async function loadOverview() {
+    const o = await apiFetch('/api/admin/muse/overview');
+    document.getElementById('tokenWarn').classList.toggle('hidden', o.token_configured);
+    const last = o.status.last_muse_access;
+    document.getElementById('lastAccess').textContent = last ? `Muse の最終アクセス: ${fmtDate(last)}` : 'Muse はまだ来ていません';
+    const sel = document.getElementById('reqBy');
+    sel.innerHTML = '<option value="">（指定なし＝全員に返事）</option>' +
+      o.family.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+  }
+
+  function renderTabs() {
+    document.getElementById('reqTabs').innerHTML = TABS.map(([k, label]) =>
+      `<button onclick="reqTab='${k}';loadRequests()" class="text-sm px-3 py-1 rounded-full ${k === reqTab
+        ? 'bg-blue-500 text-white' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}">${label}</button>`).join('');
+  }
+
+  async function loadRequests() {
+    renderTabs();
+    const q = reqTab === 'open' ? 'unconfirmed,in_progress' : 'all';
+    const list = await apiFetch('/api/admin/muse/requests?status=' + q);
+    document.getElementById('reqEmpty').classList.toggle('hidden', list.length > 0);
+    document.getElementById('reqList').innerHTML = list.map(r => {
+      const open = r.status === 'unconfirmed' || r.status === 'in_progress';
+      return `
+        <div class="bg-white rounded-lg border border-gray-200 p-3">
+          <div class="flex items-start gap-3">
+            <span class="text-xs text-gray-400 mt-0.5">#${r.no}</span>
+            <div class="flex-1 min-w-0">
+              <div class="flex items-center gap-2 mb-1 flex-wrap">
+                <span class="text-xs px-2 py-0.5 rounded-full ${STATUS_STYLE[r.status]}">${STATUS_LABEL[r.status]}</span>
+                ${r.requested_by ? `<span class="text-xs text-gray-500">${esc(r.requested_by)} から</span>` : ''}
+                <span class="text-xs text-gray-400">${fmtDate(r.created_at)}</span>
+              </div>
+              <p class="text-sm text-gray-800 whitespace-pre-wrap">${esc(r.content)}</p>
+              ${r.result ? `<p class="text-sm text-gray-600 mt-1 border-l-2 border-gray-200 pl-2 whitespace-pre-wrap">${esc(r.result)}</p>` : ''}
+            </div>
+            ${open ? `<button onclick="cancelRequest(${r.no})" class="text-xs text-gray-400 hover:text-red-500 flex-shrink-0">キャンセル</button>` : ''}
+          </div>
+        </div>`;
+    }).join('');
+  }
+
+  async function cancelRequest(no) {
+    if (!confirm(`依頼 #${no} をキャンセルしますか？`)) return;
+    try { await apiFetch(`/api/admin/muse/requests/${no}/cancel`, {method: 'POST'}); loadRequests(); }
+    catch (e) { alert('キャンセルできませんでした: ' + e.message); loadRequests(); }
+  }
+
+  document.getElementById('reqForm').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const content = document.getElementById('reqContent').value.trim();
+    if (!content) return;
+    try {
+      await apiFetch('/api/admin/muse/requests', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({content, requested_by: document.getElementById('reqBy').value || null}),
+      });
+      document.getElementById('reqContent').value = '';
+      reqTab = 'open'; loadRequests();
+    } catch (e) { alert('登録できませんでした: ' + e.message); }
+  });
+
+  async function loadTargets() {
+    const list = await apiFetch('/api/admin/muse/targets');
+    document.getElementById('targetEmpty').classList.toggle('hidden', list.length > 0);
+    document.getElementById('targetList').innerHTML = list.map(t => `
+      <div class="bg-white rounded-lg border border-gray-200 p-3 flex items-start gap-3">
+        <div class="flex-1 min-w-0">
+          <p class="text-sm font-medium ${t.watch ? 'text-gray-800' : 'text-gray-400'}">${esc(t.name)}</p>
+          ${t.conditions ? `<p class="text-xs text-gray-500 mt-1 whitespace-pre-wrap">${esc(t.conditions)}</p>`
+                         : `<p class="text-xs text-gray-400 mt-1">条件はまだ（Muse が書きます）</p>`}
+        </div>
+        <button onclick="toggleWatch('${esc(t.key)}', ${!t.watch})"
+          class="text-sm px-3 py-1 rounded-full flex-shrink-0 ${t.watch ? 'bg-blue-500 text-white' : 'bg-gray-100 text-gray-500'}">
+          ${t.watch ? 'みる' : 'みない'}</button>
+      </div>`).join('');
+  }
+
+  async function toggleWatch(key, watch) {
+    try {
+      await apiFetch('/api/admin/muse/targets/' + encodeURIComponent(key), {
+        method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({watch}),
+      });
+      loadTargets();
+    } catch (e) { alert('切り替えできませんでした: ' + e.message); }
+  }
+
+  document.getElementById('targetForm').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const name = document.getElementById('targetName').value.trim();
+    if (!name) return;
+    try {
+      await apiFetch('/api/admin/muse/targets', {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({name}),
+      });
+      document.getElementById('targetName').value = '';
+      loadTargets();
+    } catch (e) { alert('追加できませんでした: ' + e.message); }
+  });
+
+  async function loadMessages() {
+    const list = await apiFetch('/api/admin/muse/messages');
+    document.getElementById('msgEmpty').classList.toggle('hidden', list.length > 0);
+    document.getElementById('msgList').innerHTML = list.map(m => `
+      <div class="bg-white rounded-lg border border-gray-200 p-3">
+        <div class="flex items-center gap-2 mb-1 flex-wrap">
+          <span class="text-xs ${m.delivered_at ? 'text-green-600' : 'text-orange-500'}">${m.delivered_at ? '伝えた ' + fmtDate(m.delivered_at) : 'まだ伝えていない'}</span>
+          <span class="text-xs text-gray-500">${m.recipient ? esc(m.recipient) + 'へ' : '全員へ'}</span>
+          <span class="text-xs text-gray-400">${fmtDate(m.created_at)}</span>
+        </div>
+        <p class="text-sm text-gray-800 whitespace-pre-wrap">${esc(m.content)}</p>
+      </div>`).join('');
+  }
+
+  loadOverview(); loadRequests(); loadTargets(); loadMessages();
+</script>
+{% endblock %}

@@ -48,6 +48,11 @@ async def ui_messages(request: Request):
     return _templates.TemplateResponse(request=request, name="messages.html", context=_ui_context(request))
 
 
+@router.get("/ui/muse", response_class=HTMLResponse)
+async def ui_muse(request: Request):
+    return _templates.TemplateResponse(request=request, name="muse.html", context=_ui_context(request))
+
+
 @router.get("/ui/test", response_class=HTMLResponse)
 async def ui_test(request: Request):
     return _templates.TemplateResponse(request=request, name="test.html", context=_ui_context(request))

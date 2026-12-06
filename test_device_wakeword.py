@@ -72,7 +72,7 @@ def _patch_http(monkeypatch, calls, payload=None, error=None):
 
 
 def _patch_device_url(monkeypatch, url="http://192.168.10.30"):
-    monkeypatch.setattr(_devices, "_device_http_base", lambda: url)
+    monkeypatch.setattr(_devices, "_device_http_base", lambda device_id=None: url)
 
 
 def _patch_mqtt(monkeypatch, sent):

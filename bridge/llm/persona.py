@@ -115,8 +115,8 @@ def _build_family_context() -> str:
     return text
 
 
-def _build_datetime_context() -> str:
-    """現在の日時を、スタックちゃんが置かれている場所のタイムゾーンで返す。
+def _build_datetime_stamp() -> str:
+    """現在の日時の1行（例: 【現在の日時】2026年12月1日（火）20:41 JST）。
 
     設置場所を登録すると Open-Meteo からタイムゾーンを取得して location_timezone に
     保存されるので、それを使う。日本以外に置かれた場合や旅行に持ち出した場合でも
@@ -129,9 +129,20 @@ def _build_datetime_context() -> str:
     tz_label = now.strftime("%Z") or str(tz)
     return (
         f"【現在の日時】{now.year}年{now.month}月{now.day}日（{weekday}）"
-        f"{now.hour:02d}:{now.minute:02d} {tz_label}\n"
-        "日付や時刻を聞かれたら、この場所の時間で答えること。"
+        f"{now.hour:02d}:{now.minute:02d} {tz_label}"
     )
+
+
+# 日時の値は毎分変わるので instructions には入れず、発言の先頭に付ける（_build_datetime_stamp）。
+# instructions のどこかが1文字でも変わると、道具の定義や会話履歴まで含めて
+# プロンプトキャッシュが効かなくなるため（2026-12-01 実測: 説明文の2番目でも最後でも cached=0、
+# 発言の先頭に置くと 2回目以降 7,879 / 7,925 / 7,984 トークンがキャッシュに乗った）。
+DATETIME_RULE = "日付や時刻は、話しかけられた発言の先頭にある【現在の日時】（この場所の時間）で答えること。"
+
+
+def _build_datetime_context() -> str:
+    """日時の1行と答え方のルール。OpenClaw など instructions に日時を入れる経路で使う。"""
+    return f"{_build_datetime_stamp()}\n日付や時刻を聞かれたら、この場所の時間で答えること。"
 
 
 def _build_location_context() -> str:

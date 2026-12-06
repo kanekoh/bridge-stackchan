@@ -766,7 +766,6 @@ class TestChatWithOpenAIResponses:
         tool_types = [t.get("type") for t in payload.get("tools", [])]
         assert "web_search_preview" not in tool_types
 
-
     async def _payload_with_tier(self, tier: str, purpose: str = "chat", served: str | None = None) -> dict:
         body = {"id": "resp_t", "output_text": "返事"}
         if served:
@@ -812,7 +811,6 @@ class TestChatWithOpenAIResponses:
             await self._payload_with_tier("fast", served="priority")
         assert "Fast mode requested" not in caplog.text
 
-
     async def _run_with_responses(self, responses: list[dict], function_outputs: list):
         mock_http = _make_mock_http_client()
         mock_http.post = AsyncMock(side_effect=[_make_mock_response(r) for r in responses])
@@ -856,6 +854,25 @@ class TestChatWithOpenAIResponses:
         assert "rounds=2" in line
         assert "tiers=default,priority" in line
         assert '"called": ["set_timer"]' in line
+
+
+    async def test_datetime_in_input_not_instructions(self):
+        """毎分変わる日時は発言の先頭に付け、instructions には入れない（キャッシュを壊すため）。"""
+        mock_http = _make_mock_http_client(post_response=_make_mock_response({"id": "r", "output_text": "返事"}))
+        with (
+            patch("bridge.llm.backends._get_setting", return_value=""),
+            patch("main._http_client", mock_http),
+            patch("bridge.llm.backends._get_session_data",
+                  return_value=main._SessionData(None, 0, 0, None)),
+            patch("bridge.llm.backends._save_session"),
+        ):
+            await chat_with_openai_responses("いまなんじ？", speaker="えり", session_key="s")
+        payload = mock_http.post.call_args.kwargs["json"]
+        first_line, rest = payload["input"].split("\n", 1)
+        assert first_line.startswith("【現在の日時】")
+        assert rest == "[話者: えり] いまなんじ？"
+        assert "【現在の日時】" in payload["instructions"]  # ルールの文面にだけ出る
+        assert first_line not in payload["instructions"]   # 値そのものは入れない
 
 
 # ── unit: chat_with_llm ───────────────────────────────────────────────────────
@@ -1161,7 +1178,9 @@ class TestHandleFunctionCalls:
             "arguments": '{"label": "宿題確認", "seconds": 1800}',
         }]
         with patch("main._register_timer", return_value="timer-abc") as mock_reg:
-            result = await _handle_function_calls(output, {"session_key": "s", "slack_channel": "C001"})
+            result = await _handle_function_calls(
+                output, {"session_key": "s", "slack_channel": "C001", "device_id": "kitchen"},
+            )
 
         assert result is not None
         assert len(result) == 1
@@ -1173,6 +1192,7 @@ class TestHandleFunctionCalls:
             session_key="s",
             slack_channel="C001",
             snooze_seconds=None,
+            device_id="kitchen",  # 頼まれた台で鳴らす
         )
 
     async def test_call_id_fallback_to_id_when_absent(self):
@@ -1673,3 +1693,66 @@ class TestPronunciationRules:
         from bridge.core.expression import _STACKCHAN_SYSTEM_PROMPT
 
         assert "グッ モーニン" in _STACKCHAN_SYSTEM_PROMPT
+
+
+# ── unit: get_weather の結果を覚えておく ──────────────────────────────────────
+
+class TestWeatherCache:
+    def _setup(self, monkeypatch, lat="35.3"):
+        import bridge.llm.tools as tools
+        monkeypatch.setattr(tools, "_weather_cache", {})
+        settings = {"location_lat": lat, "location_lon": "139.5", "location_title": "鎌倉"}
+        monkeypatch.setattr(main, "_get_setting", lambda k, d="": settings.get(k, d))
+        daily = {
+            "time": [f"2026-12-0{i + 1}" for i in range(8)],
+            "weather_code": [0] * 8, "temperature_2m_max": [15] * 8, "temperature_2m_min": [5] * 8,
+            "precipitation_sum": [0] * 8, "precipitation_probability_max": [10] * 8,
+        }
+        resp = _make_mock_response({"current": {"temperature_2m": 12, "weather_code": 0}, "daily": daily})
+        http = _make_mock_http_client(get_response=resp)
+        monkeypatch.setattr(main, "_http_client", http)
+        return tools, http, settings
+
+    async def test_second_ask_uses_cache(self, monkeypatch):
+        """10 分以内に聞き直されたら Open-Meteo に行かない。"""
+        tools, http, _ = self._setup(monkeypatch)
+        first = await tools._tool_get_weather({})
+        second = await tools._tool_get_weather({})
+        assert http.get.await_count == 1
+        assert first == second and first["status"] == "ok"
+
+    async def test_cache_serves_any_number_of_days(self, monkeypatch):
+        """取得は 7 日分。何日先を聞かれても同じ取得結果から切り出す。"""
+        tools, http, _ = self._setup(monkeypatch)
+        week = await tools._tool_get_weather({"forecast_days": 7})
+        today = await tools._tool_get_weather({"forecast_days": 0})
+        three = await tools._tool_get_weather({"forecast_days": 3})
+        assert http.get.await_count == 1
+        assert http.get.call_args.kwargs["params"]["forecast_days"] == 8
+        assert len(week["forecast"]) == 8 and len(three["forecast"]) == 4
+        assert "forecast" not in today
+
+    async def test_cache_expires(self, monkeypatch):
+        """10 分を過ぎたら取り直す。"""
+        tools, http, _ = self._setup(monkeypatch)
+        now = [1000.0]
+        monkeypatch.setattr(tools.time, "monotonic", lambda: now[0])
+        await tools._tool_get_weather({})
+        now[0] += tools._WEATHER_CACHE_TTL_SEC + 1
+        await tools._tool_get_weather({})
+        assert http.get.await_count == 2
+
+    async def test_moved_location_is_not_served_from_cache(self, monkeypatch):
+        """設置場所が変わったら、前の場所の天気は返さない。"""
+        tools, http, settings = self._setup(monkeypatch)
+        await tools._tool_get_weather({})
+        settings["location_lat"] = "43.0"
+        await tools._tool_get_weather({})
+        assert http.get.await_count == 2
+
+    async def test_errors_are_not_cached(self, monkeypatch):
+        """取得に失敗した結果は覚えない（次に聞かれたら取り直す）。"""
+        tools, http, _ = self._setup(monkeypatch)
+        http.get = AsyncMock(side_effect=RuntimeError("down"))
+        assert (await tools._tool_get_weather({}))["status"] == "error"
+        assert tools._weather_cache == {}

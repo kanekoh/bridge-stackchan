@@ -15,7 +15,8 @@ from fastapi.responses import FileResponse
 
 from pydantic import BaseModel
 
-from bridge.config import CAPTURE_MAX_BYTES, CAPTURE_TEMP_DAYS, MQTT_DEVICE_ID
+from bridge.config import CAPTURE_MAX_BYTES, CAPTURE_TEMP_DAYS
+from bridge.devices import registry as _registry
 from bridge.core.db import _count_captures, _fetch_captures, _get_capture
 from bridge.features.capture import requests as capture_requests, store
 
@@ -76,7 +77,7 @@ async def ingest_photo(
             kind="photo",
             content_type=content_type,
             retention=retention,
-            device_id=device_id or MQTT_DEVICE_ID,
+            device_id=_registry.resolve_device_id(device_id),
             source=source,
             request_id=request_id,
             trigger=trigger,

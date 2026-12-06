@@ -18,6 +18,7 @@ from bridge.devices.mqtt import (
     _pending_acks, _main_loop, _mqtt_conn, _MqttConnection,
     publish_speak, wait_for_ack, set_main_loop,
 )
+import bridge.devices.registry as _device_registry
 
 from bridge.core.db import (
     _db_lock, _db_conn, _init_db,
@@ -214,6 +215,10 @@ app.include_router(_calendar_router)
 from bridge.api.web_checks import router as _web_checks_router
 app.include_router(_web_checks_router)
 
+from bridge.api.muse import router as _muse_router, admin_router as _muse_admin_router
+app.include_router(_muse_router)
+app.include_router(_muse_admin_router)
+
 from bridge.api.debug import router as _debug_router, _WMO_DESC
 app.include_router(_debug_router)
 
@@ -238,6 +243,7 @@ class SpeakRequest(BaseModel):
     source: str = "unknown"
     priority: str = "normal"
     request_id: str | None = None
+    device_id: str | None = None  # 省くと既定の台
 
 
 @app.post("/speak")
@@ -251,7 +257,8 @@ async def speak(req: SpeakRequest):
         raise HTTPException(status_code=502, detail=f"VOICEVOX error: {e}")
 
     try:
-        publish_speak(audio_url, audio_streaming_url, req.text, req.source, req.priority, request_id)
+        publish_speak(audio_url, audio_streaming_url, req.text, req.source, req.priority, request_id,
+                      device_id=req.device_id)
     except Exception as e:
         logger.error("MQTT error: %s", e)
         raise HTTPException(status_code=502, detail=f"MQTT error: {e}")
@@ -276,13 +283,21 @@ async def _process_ingest_audio(
     expression: str,
     upload_ms: int,
     transport: str,
+    device_id: str,
 ):
     """受信済み音声を STT → LLM → VOICEVOX → MQTT のパイプラインに流す共通処理。
 
     /ingest-audio（一括受信）と /ingest-audio-stream（逐次受信）の両方から呼ばれる。
     音声の受け取り方だけが違い、ここから先の処理は完全に同一。
+
+    device_id は「話しかけられた台」。返事・続けて話す伝言・エラーの声・道具の実行先を
+    すべてこの台にそろえる（別の台が返事をするとロボットではなくスピーカーになる）。
     """
     _t0 = time.monotonic()
+    _device_registry.touch(device_id)
+    device_prompt = _device_registry.device_context_prompt(device_id)
+    if device_prompt:
+        system_prompt_append = (system_prompt_append + "\n\n" + device_prompt).strip()
 
     # STT と話者認証は並列だが、この区間の所要時間は max(STT, 話者認証) になる。
     # どちらが律速かを知るため、それぞれの実時間を個別に計測する。
@@ -305,7 +320,7 @@ async def _process_ingest_audio(
         error_reply = _classify_api_error(e)
         if error_reply:
             try:
-                return await _deliver_error_reply(error_reply, source, priority, req_id, mode)
+                return await _deliver_error_reply(error_reply, source, priority, req_id, mode, device_id=device_id)
             except Exception as speak_e:
                 logger.error("STT error fallback speak failed: %s", speak_e)
         raise HTTPException(status_code=502, detail=f"STT error: {e}")
@@ -322,14 +337,15 @@ async def _process_ingest_audio(
             speaker,
             system_prompt_append,
             effective_session_key,
-            notify_context={"session_key": effective_session_key, "slack_channel": None, "speaker": speaker},
+            notify_context={"session_key": effective_session_key, "slack_channel": None, "speaker": speaker,
+                            "device_id": device_id},
         )
     except Exception as e:
         logger.error("LLM error: %s", e)
         error_reply = _classify_api_error(e)
         if error_reply:
             try:
-                return await _deliver_error_reply(error_reply, source, priority, req_id, mode)
+                return await _deliver_error_reply(error_reply, source, priority, req_id, mode, device_id=device_id)
             except Exception as speak_e:
                 logger.error("LLM error fallback speak failed: %s", speak_e)
         raise HTTPException(status_code=502, detail=f"LLM error: {e}")
@@ -342,7 +358,7 @@ async def _process_ingest_audio(
     # 音声合成の成否とは独立させたいのでここで保存する（失敗しても会話は継続）。
     _save_conversation(
         session_key=effective_session_key, speaker=speaker,
-        user_text=transcript, reply_text=clean_reply, source=source,
+        user_text=transcript, reply_text=clean_reply, source=source, device_id=device_id,
     )
 
     try:
@@ -375,18 +391,22 @@ async def _process_ingest_audio(
 
     if mode == "async":
         try:
-            publish_speak(audio_url, audio_streaming_url, clean_reply, source, priority, req_id, stackchan_expr)
+            publish_speak(audio_url, audio_streaming_url, clean_reply, source, priority, req_id, stackchan_expr,
+                          device_id=device_id)
         except Exception as e:
             logger.error("MQTT error: %s", e)
             raise HTTPException(status_code=502, detail=f"MQTT error: {e}")
         _record_ingest_metrics(mqtt_ms=round((time.monotonic() - _t_voicevox) * 1000))
         return {"requestId": req_id, "expression": stackchan_expr}
 
-    asyncio.create_task(_deliver_pending_messages_after(clean_reply, source, priority, session_key=effective_session_key, speaker=speaker))
+    asyncio.create_task(_deliver_pending_messages_after(
+        clean_reply, source, priority, session_key=effective_session_key, speaker=speaker, device_id=device_id,
+    ))
     _record_ingest_metrics(mqtt_ms=None)
 
     resp: dict = {
         "requestId": req_id,
+        "deviceId": device_id,
         "transcript": transcript,
         "speaker": speaker,
         "reply": clean_reply,
@@ -408,6 +428,7 @@ async def ingest_audio(
     mode: str = Form("async"),
     session_key: str = Form(""),
     expression: str = Form(""),
+    device_id: str = Form(""),
 ):
     """
     Receive audio from Stack-chan, run STT, call LLM, then deliver the reply.
@@ -418,13 +439,16 @@ async def ingest_audio(
     - priority: MQTT message priority (default: "normal")
     - request_id: caller-supplied idempotency key (auto-generated if omitted)
     - mode: "async" (default) publishes via MQTT; "sync" returns audioUrl in the response body only
-    - session_key: conversation session identifier (defaults to MQTT_DEVICE_ID)
+    - session_key: conversation session identifier (defaults to device_id)
+    - device_id: 話しかけられた台の stackchanId（省くと既定の台。古いファーム互換）
     - expression: default expression used when LLM reply does not include one (default: "neutral")
     """
     if not OPENAI_API_KEY:
         raise HTTPException(status_code=503, detail="OPENAI_API_KEY is not configured")
 
-    effective_session_key = session_key or MQTT_DEVICE_ID
+    dev_id = _device_registry.resolve_device_id(device_id)
+    # 会話の流れは台ごと。リビングで話した続きはキッチンの台には聞こえていない
+    effective_session_key = session_key or dev_id
     req_id = request_id or str(uuid.uuid4())
     # file.read() は本体の受信完了までブロックするため、この区間 ≒ M5Stack からの
     # アップロード所要時間。録音完了後に一括送信している間は丸ごと待ち時間になる。
@@ -433,14 +457,14 @@ async def ingest_audio(
     upload_ms = round((time.monotonic() - _t_upload_start) * 1000)
     filename = file.filename or "audio.wav"
     logger.info(
-        "Received audio: filename=%s size=%d upload_ms=%d request_id=%s mode=%s session_key=%s",
-        filename, len(audio_bytes), upload_ms, req_id, mode, effective_session_key,
+        "Received audio: filename=%s size=%d upload_ms=%d request_id=%s mode=%s device=%s session_key=%s",
+        filename, len(audio_bytes), upload_ms, req_id, mode, dev_id, effective_session_key,
     )
     return await _process_ingest_audio(
         audio_bytes, filename,
         system_prompt_append=system_prompt_append, source=source, priority=priority,
         req_id=req_id, mode=mode, effective_session_key=effective_session_key,
-        expression=expression, upload_ms=upload_ms, transport="batch",
+        expression=expression, upload_ms=upload_ms, transport="batch", device_id=dev_id,
     )
 
 
@@ -458,6 +482,7 @@ async def ingest_audio_stream(
     mode: str = Query("async"),
     session_key: str = Query(""),
     expression: str = Query(""),
+    device_id: str = Query(""),
 ):
     """
     録音しながら送られてくる音声をチャンク単位で受け取り、揃った時点で /ingest-audio と
@@ -476,7 +501,9 @@ async def ingest_audio_stream(
     if not OPENAI_API_KEY:
         raise HTTPException(status_code=503, detail="OPENAI_API_KEY is not configured")
 
-    effective_session_key = session_key or MQTT_DEVICE_ID
+    dev_id = _device_registry.resolve_device_id(device_id)
+    # 会話の流れは台ごと。リビングで話した続きはキッチンの台には聞こえていない
+    effective_session_key = session_key or dev_id
     req_id = request_id or str(uuid.uuid4())
 
     _t_recv_start = time.monotonic()
@@ -507,13 +534,13 @@ async def ingest_audio_stream(
 
     logger.info(
         "Received audio (stream): format=%s raw=%d wav=%d chunks=%d recv_ms=%d ttfb_ms=%d"
-        " request_id=%s mode=%s session_key=%s",
+        " request_id=%s mode=%s device=%s session_key=%s",
         audio_format, total, len(audio_bytes), len(chunks), recv_ms, ttfb_ms,
-        req_id, mode, effective_session_key,
+        req_id, mode, dev_id, effective_session_key,
     )
     return await _process_ingest_audio(
         audio_bytes, "audio.wav",
         system_prompt_append=system_prompt_append, source=source, priority=priority,
         req_id=req_id, mode=mode, effective_session_key=effective_session_key,
-        expression=expression, upload_ms=recv_ms, transport="stream",
+        expression=expression, upload_ms=recv_ms, transport="stream", device_id=dev_id,
     )

@@ -253,6 +253,60 @@ def _init_db() -> None:
             _db_conn.execute(col_def)
         except sqlite3.OperationalError:
             pass  # already exists
+    # Muse（家族が使う Meta AI のエージェント）との窓口（bridge/features/muse.py）。
+    # Muse は Webhook を受けられないので、Cloudflare 経由で /api/muse/* を取りに来る。
+    #   muse_requests: Muse への依頼。登録は Web UI。状態は unconfirmed → in_progress → done、
+    #                  途中で cancelled（UI からも Muse からも）。番号（id）が依頼番号
+    #   muse_targets : Muse に見張ってもらう対象。名前と条件は Muse が書き、UI は「みる/みない」だけ
+    _db_conn.execute("""
+        CREATE TABLE IF NOT EXISTS muse_requests (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            content      TEXT NOT NULL,
+            requested_by TEXT,
+            status       TEXT NOT NULL DEFAULT 'unconfirmed',
+            result       TEXT,
+            created_at   TEXT NOT NULL,
+            updated_at   TEXT NOT NULL,
+            updated_by   TEXT
+        )
+    """)
+    _db_conn.execute("""
+        CREATE TABLE IF NOT EXISTS muse_targets (
+            key        TEXT PRIMARY KEY,
+            name       TEXT NOT NULL,
+            conditions TEXT,
+            watch      INTEGER NOT NULL DEFAULT 1,
+            source     TEXT NOT NULL DEFAULT 'muse',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+    # 伝言の二重登録を防ぐ鍵。Muse の依頼への返事は「依頼番号＋種類」、
+    # ウォッチの知らせは「対象＋出来事の識別子」。同じ鍵は2回入らない（NULL は何件でも可）
+    try:
+        _db_conn.execute("ALTER TABLE messages ADD COLUMN dedupe_key TEXT")
+    except sqlite3.OperationalError:
+        pass  # already exists
+    _db_conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_dedupe ON messages(dedupe_key)"
+        " WHERE dedupe_key IS NOT NULL"
+    )
+    # 会話の流れ（自前で持つ履歴）。会話を Cerebras など OpenAI 以外に送るときは
+    # previous_response_id が使えないので、発言と返事をここに残して毎回送り直す。
+    # OpenAI に回した回もここに書くので、どちらで返しても流れは1本につながる。
+    # 日付が変わった分は読まない（llm_sessions の日付リセットと同じ）。古い行は書き込み時に消す。
+    _db_conn.execute("""
+        CREATE TABLE IF NOT EXISTS llm_history (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_key TEXT NOT NULL,
+            role        TEXT NOT NULL,
+            content     TEXT NOT NULL,
+            created_at  TEXT NOT NULL
+        )
+    """)
+    _db_conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_llm_history_session ON llm_history(session_key, id)"
+    )
     # 会話の生ログ。llm_sessions.summary は要約の要約で細部が失われるため、
     # 後から記憶を組み立て直せるよう発話そのものを残す。
     _db_conn.execute("""
@@ -272,6 +326,32 @@ def _init_db() -> None:
     _db_conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_conversations_speaker ON conversations(speaker, created_at)"
     )
+    # どの台が聞いた会話か。台ごとに体験を分ける（夜の記憶の同期で「聞いた話」にする）ための下地。
+    # 列を足す前の行は NULL のまま（＝既定の台が聞いたものとして扱う）。
+    try:
+        _db_conn.execute("ALTER TABLE conversations ADD COLUMN device_id TEXT")
+    except sqlite3.OperationalError:
+        pass  # already exists
+    # スタックちゃんの台の登録簿。id はファームの stackchanId（MQTT トピックの {deviceId}）。
+    # 知らない id から device/state や音声が届いたら自動で行を作る（差せば一覧に出る）。
+    #   name    : 呼び名（「リビングの子」など）。会話でこの台が自分をどう名乗るか
+    #   room    : 置いてある部屋。LLM に「きみは〇〇にいる」と伝える
+    #   home    : どの家に置いてあるか（実家に置く日のための列。いまは全台 'home'）
+    #   persona : この台にだけ足す性格・口調（システムプロンプトの末尾に足す）
+    #   http_url: デバイス本体の HTTP アドレス（ウェイクワードの距離メーター・試し撮り用）
+    _db_conn.execute("""
+        CREATE TABLE IF NOT EXISTS devices (
+            id            TEXT PRIMARY KEY,
+            name          TEXT NOT NULL DEFAULT '',
+            room          TEXT NOT NULL DEFAULT '',
+            home          TEXT NOT NULL DEFAULT 'home',
+            persona       TEXT NOT NULL DEFAULT '',
+            http_url      TEXT NOT NULL DEFAULT '',
+            enabled       INTEGER NOT NULL DEFAULT 1,
+            first_seen_at TEXT NOT NULL,
+            last_seen_at  TEXT
+        )
+    """)
     # 会話ログから夜間バッチが抽出した長期記憶。
     # about   : 誰についての記憶か（その人が話しかけたときに引く）
     # source  : 誰から聞いたか
@@ -496,9 +576,11 @@ def _save_conversation(
     user_text: str,
     reply_text: str,
     source: str,
+    device_id: str | None = None,
 ) -> None:
     """会話 1 往復を生のまま保存する（要約前の記録を残すのが目的）。
 
+    device_id は「どの台が聞いたか」。Slack など台を通らない会話は None。
     保存に失敗しても会話自体は成立させたいので、例外は握りつぶして warning に留める。
     """
     if not user_text:
@@ -507,10 +589,10 @@ def _save_conversation(
         with _db_lock:
             _db_conn.execute(  # type: ignore[union-attr]
                 "INSERT INTO conversations"
-                " (session_key, speaker, user_text, reply_text, source, created_at)"
-                " VALUES (?,?,?,?,?,?)",
+                " (session_key, speaker, user_text, reply_text, source, created_at, device_id)"
+                " VALUES (?,?,?,?,?,?,?)",
                 (session_key, speaker, user_text, reply_text, source,
-                 datetime.now(_JST).isoformat()),
+                 datetime.now(_JST).isoformat(), device_id),
             )
             _db_conn.execute(  # type: ignore[union-attr]
                 "DELETE FROM conversations WHERE id NOT IN"
@@ -805,6 +887,42 @@ def _save_session(
                 updated_at     = excluded.updated_at
             """,
             (session_key, response_id, char_count_in, char_count_out, summary, now),
+        )
+        _db_conn.commit()  # type: ignore[union-attr]
+
+
+# 自前の履歴を何日分残すか（読むのは今日の分だけ。消すのは書き込みのついで）
+_LLM_HISTORY_KEEP_DAYS = 3
+
+
+def _append_llm_history(session_key: str, role: str, content: str) -> None:
+    now = datetime.now(timezone.utc)
+    cutoff = (now - timedelta(days=_LLM_HISTORY_KEEP_DAYS)).isoformat()
+    with _db_lock:
+        _db_conn.execute(  # type: ignore[union-attr]
+            "INSERT INTO llm_history (session_key, role, content, created_at) VALUES (?, ?, ?, ?)",
+            (session_key, role, content, now.isoformat()),
+        )
+        _db_conn.execute("DELETE FROM llm_history WHERE created_at < ?", (cutoff,))  # type: ignore[union-attr]
+        _db_conn.commit()  # type: ignore[union-attr]
+
+
+def _fetch_llm_history(session_key: str, since_utc_iso: str, limit: int) -> list[dict]:
+    """since 以降の履歴を古い順に。limit を超える分は古い方から落とす。"""
+    with _db_lock:
+        rows = _db_conn.execute(  # type: ignore[union-attr]
+            "SELECT id, role, content FROM llm_history"
+            " WHERE session_key = ? AND created_at >= ? ORDER BY id DESC LIMIT ?",
+            (session_key, since_utc_iso, limit),
+        ).fetchall()
+    return [{"id": r[0], "role": r[1], "content": r[2]} for r in reversed(rows)]
+
+
+def _delete_llm_history(session_key: str, upto_id: int) -> None:
+    """要約し終えた分を消す（要約の最中に増えた行は残す）。"""
+    with _db_lock:
+        _db_conn.execute(  # type: ignore[union-attr]
+            "DELETE FROM llm_history WHERE session_key = ? AND id <= ?", (session_key, upto_id),
         )
         _db_conn.commit()  # type: ignore[union-attr]
 

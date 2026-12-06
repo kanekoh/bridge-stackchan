@@ -82,6 +82,20 @@ OPENAI_RESPONSES_WEB_SEARCH_TOOL = os.getenv("OPENAI_RESPONSES_WEB_SEARCH_TOOL",
 # 実験: True にすると Pass 1 では request_web_search のみ提示し、LLM が必要と判断したときだけ
 # Pass 2 で web_search_preview を有効化する。雑談ターンの平均レイテンシを短縮できる。
 OPENAI_RESPONSES_WEB_SEARCH_ON_DEMAND = os.getenv("OPENAI_RESPONSES_WEB_SEARCH_ON_DEMAND", "false").lower() == "true"
+# 会話（purpose=chat）だけを OpenAI 互換の Chat Completions に送る（bridge/llm/chat_provider.py）。
+# "cerebras" / "groq"。未設定・"off" なら今まで通り OpenAI だけ。UI の設定（chat_provider）が優先。
+# 1分あたりの回数（CHAT_PROVIDER_RPM）を超えそうなとき・失敗したときは、その回だけ OpenAI で返す。
+# 実測（2026-12-06、開発機）: Cerebras gpt-oss-120b は雑談 0.48秒・道具込み 0.8〜1.0秒、
+# OpenAI gpt-5.6-luna（Fast）は 1.2〜1.6秒・2.8〜3.5秒。
+CHAT_PROVIDER = os.getenv("CHAT_PROVIDER", "off")
+CHAT_PROVIDER_MODEL = os.getenv("CHAT_PROVIDER_MODEL", "gpt-oss-120b")
+CHAT_PROVIDER_RPM = os.getenv("CHAT_PROVIDER_RPM", "5")  # Cerebras 無料枠の gpt-oss-120b は 5
+CHAT_PROVIDER_REASONING_EFFORT = os.getenv("CHAT_PROVIDER_REASONING_EFFORT", "low")
+CEREBRAS_API_KEY = os.getenv("CEREBRAS_API_KEY", "")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+# Muse（Meta AI のエージェント）が /api/muse/* を呼ぶときのトークン（Authorization: Bearer）。
+# 未設定なら /api/muse/* はすべて 503（うっかり認証なしで開かないように）
+MUSE_API_TOKEN = os.getenv("MUSE_API_TOKEN", "")
 # 切り分け用フラグ (デフォルト false = 通常動作)
 DISABLE_SESSION_HISTORY = os.getenv("DISABLE_SESSION_HISTORY", "false").lower() == "true"
 DISABLE_TOOLS = os.getenv("DISABLE_TOOLS", "false").lower() == "true"
@@ -235,6 +249,8 @@ __all__ = [
     "OPENAI_RESPONSES_SERVICE_TIER",
     "OPENAI_RESPONSES_WEB_SEARCH",
     "OPENAI_RESPONSES_WEB_SEARCH_TOOL", "OPENAI_RESPONSES_WEB_SEARCH_ON_DEMAND",
+    "CHAT_PROVIDER", "CHAT_PROVIDER_MODEL", "CHAT_PROVIDER_RPM", "CHAT_PROVIDER_REASONING_EFFORT",
+    "CEREBRAS_API_KEY", "GROQ_API_KEY", "MUSE_API_TOKEN",
     "DISABLE_SESSION_HISTORY", "DISABLE_TOOLS",
     "SESSION_SUMMARY_THRESHOLD", "SESSION_SUMMARY_MAX_TOKENS",
     "DB_PATH", "CALENDAR_ENABLED", "GOOGLE_GEOLOCATION_API_KEY",

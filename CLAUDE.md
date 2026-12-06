@@ -35,6 +35,9 @@ pytest test_ui_maps.py              # 地図タイルが鍵なしで使える配
 pytest test_speaker_id.py           # 話者識別スコアの記録・集計
 pytest test_family_relations.py     # 家族の関係（親子の向き・夫婦の正規化）
 pytest test_family.py               # 家での呼び方（おとうさん＝子どもから見た父）・Slack への送信
+pytest test_devices.py              # 複数台: 話しかけられた台が返事をする・既定の台への後方互換
+pytest test_muse.py                 # Muse 連携: トークン・依頼の状態の進み方・伝言の二重登録防止と宛先・対象のみる/みない
+pytest test_chat_provider.py        # 会話だけ速いプロバイダ: 回数超え・失敗で OpenAI へ・道具を二度実行しない・履歴は1本
 pytest -k "test_parse_expression"   # 単一テスト
 
 # 起動中サービスへの E2E インターフェーステスト
@@ -53,7 +56,7 @@ python calendar_sync.py --auth --key shiori
 - `calendar_sync.py` — Google Calendar / Tasks の同期ロジック（スレッドで実行）
 - `config/expression_map.yaml` — 感情ラベル → VOICEVOX 話者ID + Stack-chan 表情名のマッピング
 - `config/songs/*.yaml` — 歌の楽譜（歌詞・音名・拍数・BPM・移調）
-- `data/bridge.db` — SQLite DB（llm_sessions / items / notification_log / calendar_sources / gate_log / song_play_log / song_trigger_overrides / captures / speaker_id_log / family_relations）
+- `data/bridge.db` — SQLite DB（llm_sessions / llm_history / items / notification_log / calendar_sources / gate_log / song_play_log / song_trigger_overrides / captures / speaker_id_log / family_relations / devices / muse_requests / muse_targets）
 - `data/songs/*.mp3` — 事前生成した歌（`/songs` で配信。キャッシュなので消してよい）
 - `data/captures/YYYY-MM/*.jpg` — Stack-chan が撮った写真（**記憶に昇格したものは消してはいけない**）
 - `data/iss/ISS_OEM.txt` — NASA の ISS 軌道暦（15日分）。取得先が落ちている間はこれで通知を続ける
@@ -72,6 +75,11 @@ python calendar_sync.py --auth --key shiori
 - `LLM_BACKEND=openclaw`: OpenClaw（OpenAI 互換 API）を使用。`OPENCLAW_BASE_URL` に接続
 - `LLM_BACKEND=openai`: OpenAI Responses API を直接使用。会話履歴は `previous_response_id` チェーンで管理
 - セッション履歴は SQLite の `llm_sessions` テーブルで管理。文字数が `SESSION_SUMMARY_THRESHOLD` を超えると自動要約してリセット
+- **会話だけ速いプロバイダ（`bridge/llm/chat_provider.py`）。** 設定 `chat_provider`（cerebras / groq）を入れると `purpose="chat"` だけ OpenAI 互換の Chat Completions に送る。Cerebras gpt-oss-120b は雑談 0.5秒・道具込み 0.8〜1.0秒で OpenAI（Fast）の約3倍速い（2026-12-06、`benchmark_chat_providers.py`）
+  - 有効な間は **session_key のある呼び出しはすべて自前の履歴（`llm_history`）で流れを持ち、`previous_response_id` を使わない**。OpenAI に回す回（通知や退避）も履歴を `input_items` で渡す。どちらで返しても流れが1本になるようにするため。今日の分だけ読み、長くなったら要約して `llm_sessions.summary` へ
+  - 1分あたりの回数（`chat_provider_rpm`）を手元で数え、**道具込みの2回分が残っていなければ最初から OpenAI**。途中で上限・429・失敗・`request_web_search` に当たったら、**そこまでの道具の呼び出しと結果ごと OpenAI に渡して続きを書かせる（道具を二度実行しない）**。理由ごとの回数は `GET /api/debug/chat-provider`
+  - qwen 系・Gemini（gemini-3.5-flash-lite）は「セットしたよ」と言って道具を呼ばない回があり不合格。絵文字は返事から落とす（♪♡ は残す）
+- **instructions に毎回変わる値を入れないこと。** 1文字でも変わると道具の定義・会話履歴まで含めてプロンプトキャッシュが外れる（説明文の最後に置いても駄目、2026-12-01 実測）。現在の日時は発言の先頭に付けている（`_build_datetime_stamp`）。`/api/debug/prompt` の `input_prefix` がそれ。LLM の内訳は `LLM breakdown` ログ（往復回数・tier・`in`/`cached` トークン）
 
 **LLM の返答フォーマット**
 LLM には必ず感情ラベルを1行目に出力させる:
@@ -99,6 +107,16 @@ paho-mqtt の永続接続クラス。`publish()` 呼び出し時に未接続な�
 - `cameraFrameSize` は QQVGA/QVGA/CIF/VGA。**VGA(640×480) が GC0308 の上限**
 - **0 や -2 を「変更なし」と混同しないこと。** 送信前に `None` のものだけ落とす（混同すると暗いまま直らない）
 
+**複数台（`bridge/devices/registry.py`）**
+台の鍵はファームの `stackchanId`（= MQTT の `{deviceId}`）だけ。`devices` テーブルに呼び名・部屋・家・性格・HTTP アドレスを持つ。
+- **知らない台は届いた時点で自動登録**（MQTT は `stackchan/+/device/state` 等で全台を購読）。編集は `/ui/device` の「台」
+- **話しかけられた台が返事をする。** `/ingest-audio`・`/ingest-audio-stream` は `device_id` を受け取り、返事・「そういえば」の伝言・エラーの声・タイマー・`take_photo` をすべてその台に通す（`notify_context["device_id"]`）。会話の流れ（`session_key`）も台ごと、`conversations.device_id` に聞いた台が残る
+- **台を名乗らない呼び出しは既定の台**（設定 `default_device_id` → 環境変数 `MQTT_DEVICE_ID`）。古いファーム・Slack・カレンダー等の通知は今まで通り
+- 呼び名か部屋を入れた台、または同じ家に2台以上あるときだけ「きみは〇〇にいる・ほかに△△がいる・向こうの話は聞こえていない」をプロンプトに足す（1台・未設定ならプロンプトは変わらない）
+- 地震は**同じ家の全台**に流す（`speak_targets`）。`home` が違う台（実家など）は地域が違うので鳴らさない。未登録の既定の台も含める（再起動直後に鳴らない事故を防ぐ）
+- `/api/device/*` は `?device_id=` で台を選べる（省略で既定の台）。`publish_speak(..., device_id=)` を省くと既定の台
+- 長期記憶（`memories`）はまだ全台で共有。台ごとの体験と夜の同期は未実装
+
 **MQTT ACK 待機**
 - `_pending_acks: dict[str, asyncio.Event]` で requestId ごとにイベントを管理
 - `on_message`（MQTT スレッド）→ `call_soon_threadsafe(event.set)`（asyncio スレッドへ通知）
@@ -111,6 +129,9 @@ paho-mqtt の永続接続クラス。`publish()` 呼び出し時に未接続な�
 - `GET /healthz` — ヘルスチェック
 - `GET /debug/connectivity` — MQTT/VOICEVOX への TCP 疎通確認
 - `POST /calendar-sources` など — カレンダーソース管理 CRUD
+- `GET /api/devices` / `PATCH /api/devices/{id}` — 台の一覧と、呼び名・部屋・家・性格・HTTP アドレスの編集
+- `GET /api/muse/status` など `/api/muse/*` — Muse が呼ぶ窓口（Bearer 必須、仕様は `docs/muse_api.md`）。画面用は `/api/admin/muse/*`、画面は `/ui/muse`
+- `GET /api/debug/chat-provider` — 会話を速いプロバイダに送る経路の状況（直近1分の回数・OpenAI に回した理由ごとの回数）
 - `GET /api/device/live` — デバイス本体の `GET /device` を Bridge 経由で読む（ウェイクワードの距離調整用の短間隔ポーリング。届かなくても 200 + `available:false`）
 - `POST /api/device/wakeword` — ウェイクワードの ON/OFF・登録・しきい値。**HTTP を先に試し、駄目なら MQTT の `device/set` に回る**
 - `POST /api/device/camera` — カメラの露出・明るさ補正・ウォームアップ枚数・JPEG画質・解像度。同じく HTTP 優先・MQTT 退避。`capture: true` は試し撮り（**HTTP でしか送れない**）
@@ -188,6 +209,14 @@ Stack-chan（M5Stack CoreS3）が撮った写真を受け取って保存する�
 - 精度は ephem(SGP4)+最新 TLE との比較で、出現時刻の差 3〜8秒・最大仰角の差 2度以内（2026-10-19 実測）
 - `GET /api/debug/iss` に暦の鮮度（作成日時・残り日数・最後の取得エラー）が出る。ダッシュボードの「ISS 次の通過」カードもこれを読む（取得に失敗していても保存分で動き続けるため、気づけるように鮮度を併記する）
 
+**Muse 連携（`bridge/features/muse.py` / `bridge/api/muse.py`、仕様は `docs/muse_api.md`）**
+Muse（家族が使う Meta AI のエージェント）との依頼・知らせの窓口。Muse は Webhook を受けられないので Muse から取りに来る。
+- **家のネットワークに入れない（2026-12-06 決定）。** Tailscale はやめ、Cloudflare Tunnel の専用ホスト名（`stackchan-muse`、Path `^/api/muse/`）+ Access のサービストークン + `MUSE_API_TOKEN`（Bearer）の三重。トークン未設定なら `/api/muse/*` は 503
+- **家の画面用は `/api/admin/muse/*` に分けてある**（`/api/muse/` で始めない。Muse のホスト名から届かないように）
+- 依頼（`muse_requests`）は画面で登録。状態は unconfirmed → in_progress → done、途中で cancelled（画面・Muse どちらも）。**done/cancelled からは動かさない**（Muse が知らずに進めたら 409 で今の状態を返す）
+- 伝言は既存の伝言板（`messages`、送り主 "Muse"）に入れ、スタックちゃんが「そういえば」で伝える。**二重登録は `messages.dedupe_key` の一意性で防ぐ**: 依頼への返事は「依頼番号＋種類」、ウォッチの知らせは「対象＋出来事の識別子」。宛先は頼んだ人／全員
+- 見張る対象（`muse_targets`）の名前と条件は Muse が書く。画面は「みる/みない」と名前だけの追加まで。Muse が書き直しても「みる/みない」は変えない
+
 **gatekeeper（`bridge/features/gatekeeper.py`）**
 発火の抑制を1か所にまとめた汎用モジュール。`allow(kind, key, ...)` → 実行 → `record(kind, key, busy_sec=...)` の順で使う。1回きり（once）・クールダウン・深夜抑制（設置場所のタイムゾーン基準）・再生中の重複防止。判定は**すべてルールベース**で LLM には問い合わせない。記録は `gate_log` テーブル。
 
@@ -237,6 +266,8 @@ Stack-chan からの ACK（`stackchan/ack`）:
 - `LLM_BACKEND` — `openclaw`（デフォルト）or `openai`
 - `OPENAI_RESPONSES_MODEL` — 会話モデル。既定は `gpt-5.6-luna`。**gpt-6-luna は半額だが2倍遅い**（同条件5回ずつで中央値 1469ms 対 3006ms、2026-10-20 実測）ため、会話は速さ優先、通知・記憶・作曲は `gpt-6-luna` に分けている
 - `OPENAI_RESPONSES_SERVICE_TIER` — `fast` で会話の返答だけ OpenAI の Fast モード（料金2倍）。**通知・記憶・作曲には付けない**（待たせても困らないため）。開発機から gpt-5.6-luna を交互12回ずつで中央値 2,370→1,722ms、p90 3,081→1,867ms（2026-12-01）。遅い回が消えるのが主な効果。gpt-5.6 系は Fast で処理されると応答の `service_tier` が `priority` になり、混雑で通常に落ちると `default`（警告ログが出る）
+- `CHAT_PROVIDER` / `CHAT_PROVIDER_MODEL` / `CHAT_PROVIDER_RPM` / `CHAT_PROVIDER_REASONING_EFFORT` — 会話だけ速いプロバイダで返す（既定 off。UI の設定が優先）。キーは `CEREBRAS_API_KEY` / `GROQ_API_KEY`
+- `MUSE_API_TOKEN` — Muse が `/api/muse/*` を呼ぶときの Bearer トークン（未設定なら閉じたまま）
 - `MQTT_ACK_TIMEOUT` — ACK タイムアウト秒数（デフォルト 15.0）
 - `CALENDAR_ENABLED` — `true` にするとカレンダー同期・通知が有効
 - `DISABLE_SESSION_HISTORY` / `DISABLE_TOOLS` — デバッグ・性能切り分け用フラグ
